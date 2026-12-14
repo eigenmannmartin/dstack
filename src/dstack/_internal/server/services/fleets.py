@@ -1027,21 +1027,44 @@ async def skip_fleet_min_processing_interval(session: AsyncSession, fleet_id: uu
 
 
 def can_create_new_cloud_instance_in_fleet(
-    fleet_model: FleetModel, fleet_spec: FleetSpec, count: int = 1
+    fleet_model: FleetModel,
+    fleet_spec: FleetSpec,
+    count: int = 1,
+    active_instances_num: Optional[int] = None,
 ) -> bool:
-    """Returns whether `count` new cloud instances fit into the fleet."""
+    """
+    Returns whether `count` new cloud instances fit into the fleet.
+    Pass `active_instances_num` if `fleet_model.instances` may not have all instances of the fleet.
+    """
     if fleet_spec.configuration.ssh_config is not None:
         return False
-    active_instances = [i for i in fleet_model.instances if i.status.is_active()]
+    if active_instances_num is None:
+        active_instances_num = len([i for i in fleet_model.instances if i.status.is_active()])
     # nodes.max is a soft limit that can be exceeded when provisioning concurrently.
     # The fleet consolidation logic will remove redundant nodes eventually.
     if (
         fleet_spec.configuration.nodes is not None
         and fleet_spec.configuration.nodes.max is not None
-        and len(active_instances) + count > fleet_spec.configuration.nodes.max
+        and active_instances_num + count > fleet_spec.configuration.nodes.max
     ):
         return False
     return True
+
+
+async def count_active_instances_by_fleet(
+    session: AsyncSession, fleet_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, int]:
+    """Returns the number of active instances of each fleet that has any."""
+    res = await session.execute(
+        select(InstanceModel.fleet_id, func.count())
+        .where(
+            InstanceModel.fleet_id.in_(fleet_ids),
+            InstanceModel.deleted == False,
+            InstanceModel.status.not_in(InstanceStatus.finished_statuses()),
+        )
+        .group_by(InstanceModel.fleet_id)
+    )
+    return {fleet_id: count for fleet_id, count in res.all() if fleet_id is not None}
 
 
 def check_can_create_new_cloud_instance_in_fleet(fleet_model: FleetModel, fleet_spec: FleetSpec):

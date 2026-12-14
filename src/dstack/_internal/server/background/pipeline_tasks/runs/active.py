@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from dstack._internal.core.errors import ServerError
 from dstack._internal.core.models.configurations import ServiceConfiguration
-from dstack._internal.core.models.profiles import StopCriteria
+from dstack._internal.core.models.profiles import RetryEvent, StopCriteria
 from dstack._internal.core.models.runs import (
     JobStatus,
     JobTerminationReason,
@@ -41,7 +41,9 @@ from dstack._internal.server.services.runs.replicas import (
 )
 from dstack._internal.server.services.runs.retry import (
     get_retry_started_at,
+    is_back_in_queue_after_preemption,
     load_last_provisioned_at,
+    load_last_provisioned_job_model,
 )
 from dstack._internal.utils.common import get_current_datetime
 from dstack._internal.utils.logging import get_logger
@@ -231,6 +233,10 @@ async def _analyze_active_run_replica(
             continue
 
         if _job_needs_retry_evaluation(job_model):
+            if await _failed_with_no_capacity_after_preemption(run_model, job_model):
+                # Preempted runs wait in the queue regardless of `retry`.
+                needs_retry = True
+                continue
             current_duration = await _should_retry_job(run_model, job_model)
             if current_duration is None:
                 contributed_statuses.add(RunStatus.FAILED)
@@ -302,6 +308,26 @@ def _job_needs_retry_evaluation(job_model: JobModel) -> bool:
         and job_model.termination_reason
         not in {JobTerminationReason.DONE_BY_RUNNER, JobTerminationReason.SCALED_DOWN}
     )
+
+
+async def _failed_with_no_capacity_after_preemption(
+    run_model: RunModel, job_model: JobModel
+) -> bool:
+    """
+    Returns whether the job failed with no capacity since its run went back to the queue
+    after it was preempted, e.g. if no offer could be provisioned.
+    """
+    if (
+        job_model.termination_reason is None
+        or job_model.termination_reason.to_retry_event() != RetryEvent.NO_CAPACITY
+    ):
+        return False
+    last_provisioned_job_model = await load_last_provisioned_job_model(
+        run_id=job_model.run_id,
+        replica_num=job_model.replica_num,
+        job_num=job_model.job_num,
+    )
+    return is_back_in_queue_after_preemption(run_model, last_provisioned_job_model)
 
 
 async def _should_retry_job(

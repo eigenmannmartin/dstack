@@ -372,6 +372,52 @@ Without `retry` on `no-capacity`, the task fails if there is no capacity when it
 
 The number of waiting tasks and how long they wait are also exported as [Prometheus metrics](metrics.md#queue).
 
+#### Preemption
+
+If a task is marked as `preemptible`, tasks ahead of it in the queue can stop it to take its instances.
+This lets small tasks use idle instances while a larger task waits for enough of them, e.g. a multi-node
+task that needs every instance of a cluster.
+
+<div editor-title=".dstack.yml">
+
+```yaml
+type: task
+name: small-experiment
+
+commands:
+  - python train.py
+
+preemptible: true
+
+retry:
+  on_events: [no-capacity]
+  duration: 1d
+```
+
+</div>
+
+A task that waits in the queue preempts `preemptible` tasks of the same project that are behind it:
+tasks with a lower `priority`, or with the same `priority` that were submitted after it.
+It preempts as few tasks as it needs, the least important first: the lowest `priority`, then the
+latest submitted. While they stop, the task holds their instances, so the tasks behind it in the
+queue cannot take them.
+
+A preempted task goes back to the queue and keeps its place there. It waits until it can start again,
+whatever its `retry` policy. Preempted runs are counted by the
+[`dstack_preempted_runs_total`](metrics.md#queue) metric.
+
+??? info "Limitations"
+    - A task only preempts other tasks if it can wait in the queue: its `retry` must include `no-capacity`,
+      or it must be back in the queue after it was preempted.
+    - A task only preempts tasks on existing instances. If a fleet can add the instances it needs
+      and its backends have offers for them, the task provisions new instances instead.
+    - A task does not preempt tasks on fleets imported from other projects.
+    - Tasks with network volumes, `instances` or node `groups` do not preempt other tasks.
+    - A task that is back in the queue, e.g. after it was preempted, only preempts tasks with a lower
+      `priority`, or with the same `priority` if they were submitted after it came back. This way,
+      a preemption only causes further preemptions of tasks with a lower `priority`.
+    - `preemptible` is not related to spot instances.
+
 ## Ports
 
 A task can configure ports. In this case, if the task is running an application on a port, `dstack apply` 

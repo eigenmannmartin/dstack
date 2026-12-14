@@ -1,3 +1,4 @@
+from typing import Optional
 from unittest.mock import patch
 
 import gpuhunt
@@ -10,11 +11,19 @@ from dstack._internal.core.models.configurations import TaskConfiguration
 from dstack._internal.core.models.profiles import Profile
 from dstack._internal.core.models.repos.local import LocalRunRepoData
 from dstack._internal.core.models.resources import ResourcesSpec
-from dstack._internal.core.models.runs import JobSpec, Requirements, RunSpec
+from dstack._internal.core.models.runs import (
+    JobSpec,
+    JobStatus,
+    JobTerminationReason,
+    Requirements,
+    RunSpec,
+)
 from dstack._internal.core.models.volumes import DaytonaVolumeConfiguration
+from dstack._internal.server.models import JobModel
 from dstack._internal.server.services.docker import ImageConfig
 from dstack._internal.server.services.jobs import (
     _get_job_mount_point_attached_volume,
+    _get_job_status_message,
     get_job_specs_from_run_spec,
     job_spec_updatable_in_place,
 )
@@ -219,3 +228,34 @@ class TestGetJobMountPointAttachedVolume:
         )
 
         assert _get_job_mount_point_attached_volume(volumes, provisioning_data) == volumes[2]
+
+
+class TestGetJobStatusMessage:
+    @pytest.mark.parametrize(
+        ("status", "termination_reason", "wait_reason", "expected"),
+        [
+            (JobStatus.SUBMITTED, None, "Fleet is at capacity", "waiting"),
+            (JobStatus.SUBMITTED, None, None, "submitted"),
+            # Stopped while it waited in the queue.
+            (
+                JobStatus.TERMINATED,
+                JobTerminationReason.TERMINATED_BY_USER,
+                "Fleet is at capacity",
+                "stopped",
+            ),
+            (JobStatus.TERMINATED, JobTerminationReason.PREEMPTED, None, "preempted"),
+            (JobStatus.TERMINATED, JobTerminationReason.TERMINATED_BY_SERVER, None, "terminated"),
+        ],
+    )
+    def test_returns_status_message(
+        self,
+        status: JobStatus,
+        termination_reason: Optional[JobTerminationReason],
+        wait_reason: Optional[str],
+        expected: str,
+    ):
+        job_model = JobModel(
+            status=status, termination_reason=termination_reason, wait_reason=wait_reason
+        )
+
+        assert _get_job_status_message(job_model) == expected

@@ -94,6 +94,7 @@ def test_get_error_returns_expected_messages():
         JobTerminationReason.ABORTED_BY_USER,
         JobTerminationReason.TERMINATED_BY_SERVER,
         JobTerminationReason.CONTAINER_EXITED_WITH_ERROR,
+        JobTerminationReason.PREEMPTED,
     ]
 
     for reason in JobTerminationReason:
@@ -109,6 +110,7 @@ def test_run_get_error_returns_none_for_specific_reasons():
         RunTerminationReason.JOB_FAILED,
         RunTerminationReason.STOPPED_BY_USER,
         RunTerminationReason.ABORTED_BY_USER,
+        RunTerminationReason.PREEMPTED,
     ]
 
     for reason in RunTerminationReason:

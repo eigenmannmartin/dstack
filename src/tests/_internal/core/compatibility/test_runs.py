@@ -54,6 +54,20 @@ class TestGetRunSpecExcludes:
             else:
                 assert options["min_inet_down"] == min_inet_down
 
+    @pytest.mark.parametrize("preemptible", [None, False, True])
+    def test_omits_unset_preemptible(self, preemptible: Optional[bool]):
+        run_spec = get_run_spec(
+            repo_id="test-repo",
+            configuration=TaskConfiguration(commands=["echo"], preemptible=preemptible),
+        )
+
+        body = run_spec.model_dump(exclude=get_run_spec_excludes(run_spec))
+
+        if preemptible is None:
+            assert "preemptible" not in body["configuration"]
+        else:
+            assert body["configuration"]["preemptible"] is preemptible
+
 
 class TestGetJobSpecExcludes:
     @pytest.mark.parametrize("min_inet_down", [None, 8000])

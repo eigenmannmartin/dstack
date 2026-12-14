@@ -924,12 +924,16 @@ async def _apply_terminating_result(
             .where(
                 RunModel.id == item.id,
                 RunModel.lock_token == item.lock_token,
+                # `stop_runs` may change the reason while the run is processed, e.g. when
+                # the user stops a preempted run, which would otherwise be resubmitted.
+                RunModel.termination_reason == context.run_model.termination_reason,
             )
             .values(**result.run_update_map)
             .returning(RunModel.id)
         )
         updated_run_ids = list(res.scalars().all())
         if len(updated_run_ids) == 0:
+            # If only the reason changed, the run is processed again once its lock expires.
             # The only side-effects are runner stop signal and service deregistration,
             # and they are idempotent, so no need for cleanup.
             log_lock_token_changed_after_processing(logger, item)

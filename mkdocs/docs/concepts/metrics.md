@@ -205,6 +205,7 @@ Queue metrics describe the tasks in the [queue](../concepts/tasks.md#queue) of e
     |---------------------------------|---------|-----------------------------------------------------------------------------------------------------|--------------|
     | `dstack_queue_runs`             | *gauge* | Number of task runs in the project queue. Reported as `0.0` for every project with an empty queue   | `3.0`, `0.0` |
     | `dstack_queue_run_wait_seconds` | *gauge* | Seconds since the queued run was submitted or, for a scheduled run, last triggered                  | `734.5`      |
+    | `dstack_preempted_runs_total`   | *counter* | Number of runs [preempted](../concepts/tasks.md#preemption) for runs ahead of them in the queue, counted by each server replica since it started | `2.0` |
 
 === "Labels"
 
@@ -214,8 +215,11 @@ Queue metrics describe the tasks in the [queue](../concepts/tasks.md#queue) of e
     | `dstack_user_name`[^2] | *string* | User name    | `alice`                                |
     | `dstack_run_name`[^2]  | *string* | Run name     | `trl-sft`                              |
     | `dstack_run_id`[^2]    | *string* | Run ID       | `51e837bf-fae9-4a37-ac9c-85c005606c22` |
+    | `project_name`[^3]     | *string* | Project name | `main`                                 |
+    | `run_type`[^3]         | *string* | Run configuration type | `task`                       |
 
     [^2]: For `dstack_queue_run_wait_seconds` only.
+    [^3]: For `dstack_preempted_runs_total`, instead of the labels above.
 
 ### Server health metrics
 

@@ -95,6 +95,8 @@ class RunTerminationReason(str, Enum):
     ABORTED_BY_USER = "aborted_by_user"
     SERVER_ERROR = "server_error"
     GATEWAY_ERROR = "gateway_error"
+    PREEMPTED = "preempted"
+    """The run is stopped for a run ahead of it in the queue, and then goes back to the queue."""
 
     def to_job_termination_reason(self) -> "JobTerminationReason":
         """
@@ -109,6 +111,7 @@ class RunTerminationReason(str, Enum):
             self.ABORTED_BY_USER: JobTerminationReason.ABORTED_BY_USER,
             self.SERVER_ERROR: JobTerminationReason.TERMINATED_BY_SERVER,
             self.GATEWAY_ERROR: JobTerminationReason.TERMINATED_BY_SERVER,
+            self.PREEMPTED: JobTerminationReason.PREEMPTED,
         }
         return mapping[self]
 
@@ -121,6 +124,8 @@ class RunTerminationReason(str, Enum):
             self.ABORTED_BY_USER: RunStatus.TERMINATED,
             self.SERVER_ERROR: RunStatus.FAILED,
             self.GATEWAY_ERROR: RunStatus.FAILED,
+            # Not used: a preempted run goes back to the queue instead of finishing.
+            self.PREEMPTED: RunStatus.TERMINATED,
         }
         return mapping[self]
 
@@ -152,6 +157,7 @@ class JobTerminationReason(str, Enum):
     TERMINATED_BY_SERVER = "terminated_by_server"
     INACTIVITY_DURATION_EXCEEDED = "inactivity_duration_exceeded"
     TERMINATED_DUE_TO_UTILIZATION_POLICY = "terminated_due_to_utilization_policy"
+    PREEMPTED = "preempted"
     # Set by the runner
     CONTAINER_EXITED_WITH_ERROR = "container_exited_with_error"
     PORTS_BINDING_FAILED = "ports_binding_failed"
@@ -177,6 +183,7 @@ class JobTerminationReason(str, Enum):
             self.TERMINATED_BY_SERVER: JobStatus.TERMINATED,
             self.INACTIVITY_DURATION_EXCEEDED: JobStatus.TERMINATED,
             self.TERMINATED_DUE_TO_UTILIZATION_POLICY: JobStatus.TERMINATED,
+            self.PREEMPTED: JobStatus.TERMINATED,
             self.CONTAINER_EXITED_WITH_ERROR: JobStatus.FAILED,
             self.PORTS_BINDING_FAILED: JobStatus.FAILED,
             self.CREATING_CONTAINER_ERROR: JobStatus.FAILED,

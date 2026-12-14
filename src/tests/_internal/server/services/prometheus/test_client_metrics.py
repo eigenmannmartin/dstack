@@ -33,6 +33,17 @@ class TestRunMetrics:
         mock_counter.labels.assert_called_once_with(project_name=project_name, run_type=run_type)
         mock_labels.inc.assert_called_once()
 
+    def test_increment_preempted_runs(self, monkeypatch):
+        mock_counter = MagicMock()
+        mock_labels = MagicMock()
+        mock_counter.labels.return_value = mock_labels
+        monkeypatch.setattr(run_metrics, "_preempted_runs_total", mock_counter)
+
+        run_metrics.increment_preempted_runs("test-project", "task")
+
+        mock_counter.labels.assert_called_once_with(project_name="test-project", run_type="task")
+        mock_labels.inc.assert_called_once()
+
     def test_multiple_calls_to_log_submit_to_provision_duration(self):
         run_metrics.log_submit_to_provision_duration(60.0, "project1", "dev")
         run_metrics.log_submit_to_provision_duration(120.0, "project1", "prod")

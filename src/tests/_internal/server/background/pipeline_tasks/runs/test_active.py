@@ -713,6 +713,66 @@ class TestRunActiveWorker:
         assert interrupted_job.id in [j.id for j in jobs]
         assert jobs[-1].status == JobStatus.SUBMITTED
 
+    @pytest.mark.parametrize(
+        ("last_provisioned_termination_reason", "retries"),
+        [
+            pytest.param(JobTerminationReason.PREEMPTED, True, id="preempted"),
+            pytest.param(None, False, id="never-provisioned"),
+        ],
+    )
+    async def test_retries_no_capacity_without_retry_only_after_preemption(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: RunWorker,
+        last_provisioned_termination_reason: Optional[JobTerminationReason],
+        retries: bool,
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run_spec = get_run_spec(
+            repo_id=repo.name,
+            configuration=TaskConfiguration(commands=["echo hello"], preemptible=True),
+        )
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_spec=run_spec,
+            status=RunStatus.SUBMITTED,
+        )
+        submission_num = 0
+        if last_provisioned_termination_reason is not None:
+            await create_job(
+                session=session,
+                run=run,
+                status=JobStatus.TERMINATED,
+                termination_reason=last_provisioned_termination_reason,
+                submission_num=0,
+                job_provisioning_data=get_job_provisioning_data(),
+            )
+            submission_num = 1
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            submission_num=submission_num,
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        if retries:
+            assert run.status == RunStatus.PENDING
+        else:
+            assert run.status == RunStatus.TERMINATING
+            assert run.termination_reason == RunTerminationReason.JOB_FAILED
+
     async def test_retries_scheduled_run_no_capacity_from_trigger_time(
         self, test_db, session: AsyncSession, worker: RunWorker
     ) -> None:

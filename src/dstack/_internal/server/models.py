@@ -559,6 +559,12 @@ class JobModel(PipelineModelMixin, BaseModel):
     Cleared when the job is assigned, fails to start, or finds capacity that other pipelines have
     locked for now. A job that is stopped while waiting keeps it. `None` for jobs that never waited.
     """
+    held_instance_ids: Mapped[Optional[str]] = mapped_column(Text)
+    """`held_instance_ids` is a JSON list of the instances that the waiting job of a queued task
+    holds after preempting runs on them, one for each node. While the job is submitted and has no
+    instance, runs behind its run in the queue cannot use the instances.
+    See `services/runs/preemption.py`.
+    """
     disconnected_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime)
     """`disconnected_at` stores the first time connectivity issues were seen with the instance.
     It resets every time connectivity is restored.
