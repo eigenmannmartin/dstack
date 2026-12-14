@@ -8,11 +8,17 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dstack._internal.core.models.backends.base import BackendType
-from dstack._internal.core.models.configurations import DevEnvironmentConfiguration
+from dstack._internal.core.models.configurations import (
+    DevEnvironmentConfiguration,
+    TaskConfiguration,
+)
+from dstack._internal.core.models.duration import Duration
+from dstack._internal.core.models.profiles import Profile, ProfileRetry, RetryEvent
 from dstack._internal.core.models.runs import (
     JobProvisioningData,
     JobRuntimeData,
     JobStatus,
+    JobTerminationReason,
     RunStatus,
 )
 from dstack._internal.core.models.users import GlobalRole, ProjectRole
@@ -317,11 +323,122 @@ class TestGetPrometheusMetrics:
             # TYPE FIELD_2 counter
             FIELD_2{{gpu="0",dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="run-1",dstack_run_id="{job_1_1.run_id}",dstack_job_name="run-1-0-0",dstack_job_id="{job_1_1.id}",dstack_job_num="0",dstack_replica_num="0",dstack_run_type="dev-environment",dstack_backend="aws",dstack_gpu="V4"}} 337325.0 1395066363000
             FIELD_2{{gpu="1",dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="run-1",dstack_run_id="{job_1_1.run_id}",dstack_job_name="run-1-0-0",dstack_job_id="{job_1_1.id}",dstack_job_num="0",dstack_replica_num="0",dstack_run_type="dev-environment",dstack_backend="aws",dstack_gpu="V4"}} 987169.0 1395066363010
+            # HELP dstack_queue_runs Number of runs in the project queue, by queue state
+            # TYPE dstack_queue_runs gauge
+            dstack_queue_runs{{dstack_project_name="project-1",dstack_queue_state="submitted"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-1",dstack_queue_state="waiting"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-1",dstack_queue_state="pending"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-2",dstack_queue_state="submitted"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-2",dstack_queue_state="waiting"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-2",dstack_queue_state="pending"}} 0.0
         """)
             + "\n"
             + BASE_CLIENT_METRICS.decode().strip()
         )
         assert response.text.strip() == expected
+
+    async def test_returns_queue_metrics(self, session: AsyncSession, client: AsyncClient):
+        user = await create_user(session=session, name="test-user", global_role=GlobalRole.USER)
+        project_1 = await _create_project(session, "project-1", user)
+        await _create_project(session, "project-2", user)
+        waiting_run = await _create_task_run(
+            session=session,
+            run_name="waiting",
+            project=project_1,
+            user=user,
+            status=RunStatus.SUBMITTED,
+            priority=20,
+            queue_position=0,
+            submitted_at=FAKE_NOW - timedelta(minutes=10),
+        )
+        await create_job(session=session, run=waiting_run, wait_reason="Fleet is at capacity")
+        pending_run = await _create_task_run(
+            session=session,
+            run_name="pending",
+            project=project_1,
+            user=user,
+            status=RunStatus.PENDING,
+            priority=10,
+            queue_position=1,
+            resubmission_attempt=2,
+            submitted_at=FAKE_NOW - timedelta(minutes=30),
+        )
+        await create_job(
+            session=session,
+            run=pending_run,
+            status=JobStatus.TERMINATED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+        )
+        submitted_run = await _create_task_run(
+            session=session,
+            run_name="submitted",
+            project=project_1,
+            user=user,
+            status=RunStatus.SUBMITTED,
+            queue_position=2,
+            retry=False,
+            submitted_at=FAKE_NOW - timedelta(minutes=1),
+        )
+        await create_job(session=session, run=submitted_run)
+        # Running tasks keep their queue positions but are not in the queue
+        running_run = await _create_task_run(
+            session=session,
+            run_name="running",
+            project=project_1,
+            user=user,
+            status=RunStatus.RUNNING,
+            queue_position=3,
+        )
+        await create_job(session=session, run=running_run, status=JobStatus.RUNNING)
+        # Dev environments are not queued
+        await _create_run(session, "dev", project_1, user, RunStatus.SUBMITTED)
+
+        response = await client.get("/metrics")
+
+        assert response.status_code == 200
+        queue_metrics = "\n".join(
+            line for line in response.text.splitlines() if "dstack_queue_" in line
+        )
+        run_labels = {
+            run.run_name: (
+                f'dstack_project_name="project-1",dstack_user_name="test-user",'
+                f'dstack_run_name="{run.run_name}",dstack_run_id="{run.id}"'
+            )
+            for run in [waiting_run, pending_run, submitted_run]
+        }
+        assert queue_metrics == dedent(f"""\
+            # HELP dstack_queue_runs Number of runs in the project queue, by queue state
+            # TYPE dstack_queue_runs gauge
+            dstack_queue_runs{{dstack_project_name="project-1",dstack_queue_state="submitted"}} 1.0
+            dstack_queue_runs{{dstack_project_name="project-1",dstack_queue_state="waiting"}} 1.0
+            dstack_queue_runs{{dstack_project_name="project-1",dstack_queue_state="pending"}} 1.0
+            dstack_queue_runs{{dstack_project_name="project-2",dstack_queue_state="submitted"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-2",dstack_queue_state="waiting"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-2",dstack_queue_state="pending"}} 0.0
+            # HELP dstack_queue_run_position Position of the run in the project queue, starting from 1
+            # TYPE dstack_queue_run_position gauge
+            dstack_queue_run_position{{{run_labels["waiting"]}}} 1.0
+            dstack_queue_run_position{{{run_labels["pending"]}}} 2.0
+            dstack_queue_run_position{{{run_labels["submitted"]}}} 3.0
+            # HELP dstack_queue_run_priority Priority of the run in the queue
+            # TYPE dstack_queue_run_priority gauge
+            dstack_queue_run_priority{{{run_labels["waiting"]}}} 20.0
+            dstack_queue_run_priority{{{run_labels["pending"]}}} 10.0
+            dstack_queue_run_priority{{{run_labels["submitted"]}}} 0.0
+            # HELP dstack_queue_run_wait_seconds Seconds the run has been waiting in the queue
+            # TYPE dstack_queue_run_wait_seconds gauge
+            dstack_queue_run_wait_seconds{{{run_labels["waiting"]}}} 600.0
+            dstack_queue_run_wait_seconds{{{run_labels["pending"]}}} 1800.0
+            dstack_queue_run_wait_seconds{{{run_labels["submitted"]}}} 60.0
+            # HELP dstack_queue_run_resubmission_attempts Number of times the run has been resubmitted since it last started provisioning
+            # TYPE dstack_queue_run_resubmission_attempts gauge
+            dstack_queue_run_resubmission_attempts{{{run_labels["waiting"]}}} 0.0
+            dstack_queue_run_resubmission_attempts{{{run_labels["pending"]}}} 2.0
+            dstack_queue_run_resubmission_attempts{{{run_labels["submitted"]}}} 0.0
+            # HELP dstack_queue_run_retry_remaining_seconds Seconds until the run stops waiting for capacity and fails if it has not started
+            # TYPE dstack_queue_run_retry_remaining_seconds gauge
+            dstack_queue_run_retry_remaining_seconds{{{run_labels["waiting"]}}} 3000.0
+            dstack_queue_run_retry_remaining_seconds{{{run_labels["pending"]}}} 1800.0""")
 
     @patch("prometheus_client.generate_latest", lambda: BASE_CLIENT_METRICS)
     async def test_returns_empty_response_if_no_runs(self, client: AsyncClient):
@@ -384,6 +501,43 @@ async def _create_run(
         run_spec=run_spec,
         status=status,
         submitted_at=submitted_at,
+    )
+
+
+async def _create_task_run(
+    session: AsyncSession,
+    run_name: str,
+    project: ProjectModel,
+    user: UserModel,
+    status: RunStatus,
+    queue_position: int,
+    priority: int = 0,
+    resubmission_attempt: int = 0,
+    retry: bool = True,
+    submitted_at: datetime = FAKE_NOW,
+) -> RunModel:
+    repo = await create_repo(session=session, project_id=project.id, repo_name=f"{run_name}-repo")
+    profile = Profile(name="default")
+    if retry:
+        profile.retry = ProfileRetry(on_events=[RetryEvent.NO_CAPACITY], duration=Duration(3600))
+    run_spec = get_run_spec(
+        run_name=run_name,
+        repo_id=repo.name,
+        configuration=TaskConfiguration(commands=["echo"]),
+        profile=profile,
+    )
+    return await create_run(
+        session=session,
+        project=project,
+        repo=repo,
+        user=user,
+        run_name=run_name,
+        run_spec=run_spec,
+        status=status,
+        submitted_at=submitted_at,
+        priority=priority,
+        queue_position=queue_position,
+        resubmission_attempt=resubmission_attempt,
     )
 
 

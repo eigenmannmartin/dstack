@@ -51,7 +51,7 @@ To enable exporting metrics to Prometheus, set the
 `DSTACK_ENABLE_PROMETHEUS_METRICS` environment variable and configure Prometheus to scrape metrics from
 `<dstack server URL>/metrics`.
 
-In addition to the essential metrics available via the CLI and UI, `dstack` exports additional metrics to Prometheus, including data on fleets, runs, jobs, and DCGM metrics.
+In addition to the essential metrics available via the CLI and UI, `dstack` exports additional metrics to Prometheus, including data on fleets, runs, jobs, the task queue, and DCGM metrics.
 
 ??? info "NVIDIA DCGM"
     NVIDIA DCGM metrics are automatically collected for `aws`, `azure`, `gcp`, and `oci` backends,
@@ -193,6 +193,35 @@ telemetry, and more.
     | `dstack_gpu_num`[^1]  | *integer* | GPU number (0-based)   | `0`                                    |
 
     [^1]: For `dstack_gpu_*` metrics only.
+
+### Queue
+
+Queue metrics describe the [queue](../concepts/tasks.md#queue) of tasks in each project:
+how many runs wait, in which order, for how long, and how long they may still wait for capacity.
+
+=== "Metrics"
+
+    | Name                                       | Type    | Description                                                                                                                   | Examples     |
+    |--------------------------------------------|---------|-------------------------------------------------------------------------------------------------------------------------------|--------------|
+    | `dstack_queue_runs`                        | *gauge* | Number of runs in the project queue, by queue state. Reported as `0.0` for every project with an empty queue                  | `3.0`, `0.0` |
+    | `dstack_queue_run_position`                | *gauge* | Position of the run in the project queue, starting from 1                                                                     | `1.0`        |
+    | `dstack_queue_run_priority`                | *gauge* | Priority of the run                                                                                                           | `50.0`       |
+    | `dstack_queue_run_wait_seconds`            | *gauge* | Seconds the run has been waiting in the queue: since it was submitted, or since its job last ran if it is retried             | `734.5`      |
+    | `dstack_queue_run_resubmission_attempts`   | *gauge* | Number of times the run has been resubmitted since it last started provisioning                                               | `2.0`        |
+    | `dstack_queue_run_retry_remaining_seconds` | *gauge* | Seconds until the run stops waiting for capacity and fails if it has not started. Only for runs that retry on `no-capacity`   | `2865.5`     |
+
+=== "Labels"
+
+    | Label                    | Type     | Description                                                                                                                                         | Examples                               |
+    |--------------------------|----------|:----------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------|
+    | `dstack_project_name`    | *string* | Project name                                                                                                                                        | `main`                                 |
+    | `dstack_queue_state`[^2] | *string* | `submitted`: the run is about to be scheduled; `waiting`: the run waits for capacity; `pending`: the run waits to be resubmitted after its job failed | `waiting`                              |
+    | `dstack_user_name`[^3]   | *string* | User name                                                                                                                                           | `alice`                                |
+    | `dstack_run_name`[^3]    | *string* | Run name                                                                                                                                            | `trl-sft`                              |
+    | `dstack_run_id`[^3]      | *string* | Run ID                                                                                                                                              | `51e837bf-fae9-4a37-ac9c-85c005606c22` |
+
+    [^2]: For `dstack_queue_runs` only.
+    [^3]: For `dstack_queue_run_*` metrics only.
 
 ### Server health metrics
 
