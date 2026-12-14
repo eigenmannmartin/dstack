@@ -26,10 +26,11 @@ from dstack._internal.server.models import (
 )
 from dstack._internal.server.services.instances import get_instance_offer
 from dstack._internal.server.services.jobs import get_job_provisioning_data, get_job_runtime_data
-from dstack._internal.server.services.runs import (
-    QueuedRunInfo,
-    get_run_spec,
-    list_queued_run_infos,
+from dstack._internal.server.services.runs import get_run_spec
+from dstack._internal.server.services.runs.queue import (
+    QUEUE_ORDER_BY,
+    get_queued_run_status_filter,
+    is_queued_run_spec,
 )
 from dstack._internal.utils.common import get_current_datetime
 
@@ -216,42 +217,47 @@ async def get_queue_metrics(session: AsyncSession) -> Iterable[Metric]:
         select(ProjectModel.name).where(ProjectModel.deleted == False).order_by(ProjectModel.name)
     )
     # Report empty queues as zero so that queue lengths do not disappear when queues drain
-    queue_lengths: dict[str, dict[str, int]] = {
-        project_name: dict.fromkeys(_QUEUE_STATES, 0) for project_name in res.scalars().all()
-    }
-    queued_run_infos = sorted(
-        await list_queued_run_infos(session=session),
-        key=lambda i: (i.run_model.project.name, i.position),
+    queue_lengths = dict.fromkeys(res.scalars().all(), 0)
+    now = get_current_datetime()
+    res = await session.execute(
+        select(RunModel)
+        .join(RunModel.project)
+        .join(RunModel.user)
+        .where(
+            ProjectModel.deleted == False,
+            RunModel.deleted == False,
+            get_queued_run_status_filter(now),
+        )
+        .order_by(ProjectModel.name, *QUEUE_ORDER_BY)
+        .options(
+            load_only(
+                RunModel.id,
+                RunModel.run_name,
+                RunModel.run_spec,
+                RunModel.submitted_at,
+                RunModel.next_triggered_at,
+            ),
+            joinedload(RunModel.project).load_only(ProjectModel.name),
+            joinedload(RunModel.user).load_only(UserModel.name),
+        )
     )
     metrics = _QueueMetrics()
-    now = get_current_datetime()
-    for info in queued_run_infos:
-        run_model = info.run_model
+    for run_model in res.scalars().all():
+        if not is_queued_run_spec(get_run_spec(run_model)):
+            continue
         project_name = run_model.project.name
-        project_queue_lengths = queue_lengths.setdefault(
-            project_name, dict.fromkeys(_QUEUE_STATES, 0)
-        )
-        project_queue_lengths[_get_queue_state(info)] += 1
+        queue_lengths[project_name] = queue_lengths.get(project_name, 0) + 1
         labels: dict[str, str] = {
             "dstack_project_name": project_name,
             "dstack_user_name": run_model.user.name,
             "dstack_run_name": run_model.run_name,
             "dstack_run_id": str(run_model.id),
         }
-        metrics.add_sample(_QUEUE_RUN_POSITION, labels, info.position)
-        metrics.add_sample(_QUEUE_RUN_PRIORITY, labels, run_model.priority)
-        wait_duration = (now - info.waiting_since).total_seconds()
+        queued_at = run_model.next_triggered_at or run_model.submitted_at
+        wait_duration = (now - queued_at).total_seconds()
         metrics.add_sample(_QUEUE_RUN_WAIT_DURATION, labels, max(wait_duration, 0.0))
-        metrics.add_sample(
-            _QUEUE_RUN_RESUBMISSION_ATTEMPTS, labels, run_model.resubmission_attempt
-        )
-        if info.retry is not None and info.retry.deadline is not None:
-            remaining = (info.retry.deadline - now).total_seconds()
-            metrics.add_sample(_QUEUE_RUN_RETRY_REMAINING, labels, max(remaining, 0.0))
-    for project_name, project_queue_lengths in queue_lengths.items():
-        for state, count in project_queue_lengths.items():
-            labels = {"dstack_project_name": project_name, "dstack_queue_state": state}
-            metrics.add_sample(_QUEUE_RUNS, labels, count)
+    for project_name, queue_length in queue_lengths.items():
+        metrics.add_sample(_QUEUE_RUNS, {"dstack_project_name": project_name}, queue_length)
     return metrics.values()
 
 
@@ -277,16 +283,7 @@ _JOB_GPU_USAGE_RATIO = "dstack_job_gpu_usage_ratio"
 _JOB_GPU_MEMORY_TOTAL = "dstack_job_gpu_memory_total_bytes"
 _JOB_GPU_MEMORY_USAGE = "dstack_job_gpu_memory_usage_bytes"
 _QUEUE_RUNS = "dstack_queue_runs"
-_QUEUE_RUN_POSITION = "dstack_queue_run_position"
-_QUEUE_RUN_PRIORITY = "dstack_queue_run_priority"
 _QUEUE_RUN_WAIT_DURATION = "dstack_queue_run_wait_seconds"
-_QUEUE_RUN_RESUBMISSION_ATTEMPTS = "dstack_queue_run_resubmission_attempts"
-_QUEUE_RUN_RETRY_REMAINING = "dstack_queue_run_retry_remaining_seconds"
-
-_QUEUE_STATE_SUBMITTED = "submitted"
-_QUEUE_STATE_WAITING = "waiting"
-_QUEUE_STATE_PENDING = "pending"
-_QUEUE_STATES = [_QUEUE_STATE_SUBMITTED, _QUEUE_STATE_WAITING, _QUEUE_STATE_PENDING]
 
 
 class _Metrics(dict[str, Metric]):
@@ -352,19 +349,11 @@ class _JobMetrics(_Metrics):
 
 class _QueueMetrics(_Metrics):
     metrics = [
-        (_QUEUE_RUNS, _GAUGE, "Number of runs in the project queue, by queue state"),
-        (_QUEUE_RUN_POSITION, _GAUGE, "Position of the run in the project queue, starting from 1"),
-        (_QUEUE_RUN_PRIORITY, _GAUGE, "Priority of the run in the queue"),
-        (_QUEUE_RUN_WAIT_DURATION, _GAUGE, "Seconds the run has been waiting in the queue"),
+        (_QUEUE_RUNS, _GAUGE, "Number of task runs in the project queue"),
         (
-            _QUEUE_RUN_RESUBMISSION_ATTEMPTS,
+            _QUEUE_RUN_WAIT_DURATION,
             _GAUGE,
-            "Number of times the run has been resubmitted since it last started provisioning",
-        ),
-        (
-            _QUEUE_RUN_RETRY_REMAINING,
-            _GAUGE,
-            "Seconds until the run stops waiting for capacity and fails if it has not started",
+            "Seconds since the queued run was submitted or, if scheduled, triggered",
         ),
     ]
 
@@ -397,14 +386,6 @@ async def _get_job_prometheus_metrics(
         select(JobPrometheusMetrics).where(JobPrometheusMetrics.job_id.in_(job_ids))
     )
     return {p.job_id: p for p in res.scalars().all()}
-
-
-def _get_queue_state(info: QueuedRunInfo) -> str:
-    if info.run_model.status == RunStatus.PENDING:
-        return _QUEUE_STATE_PENDING
-    if info.wait_reason is not None:
-        return _QUEUE_STATE_WAITING
-    return _QUEUE_STATE_SUBMITTED
 
 
 def _render_metrics(metrics: Iterable[Metric]) -> Generator[str, None, None]:

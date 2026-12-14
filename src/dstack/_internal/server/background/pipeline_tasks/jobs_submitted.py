@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional, Sequence, Union
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, contains_eager, joinedload, load_only, selectinload
 
@@ -39,6 +39,7 @@ from dstack._internal.core.models.profiles import (
     DEFAULT_RUN_TERMINATION_IDLE_TIME,
     CreationPolicy,
     Profile,
+    RetryEvent,
     TerminationPolicy,
 )
 from dstack._internal.core.models.resources import Memory
@@ -141,9 +142,10 @@ from dstack._internal.server.services.runs.plan import (
     get_targeted_instance_offers,
     select_run_candidate_fleet_models_with_filters,
 )
-from dstack._internal.server.services.runs.queue import is_queued_run
+from dstack._internal.server.services.runs.queue import RUN_QUEUED_AT, is_queued_run_spec
 from dstack._internal.server.services.runs.retry import (
-    get_capacity_wait_deadline,
+    get_retry_started_at,
+    is_retry_duration_exceeded,
     load_last_provisioned_at,
 )
 from dstack._internal.server.services.runs.spec import (
@@ -157,6 +159,12 @@ from dstack._internal.utils.interpolator import InterpolatorError
 from dstack._internal.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+_WAITING_JOB_PROCESSING_INTERVAL = timedelta(seconds=30)
+"""
+How often a job that waits for capacity in the queue is processed again.
+Released capacity wakes up the first waiting jobs earlier.
+"""
 
 
 @dataclass
@@ -173,7 +181,6 @@ class JobSubmittedPipeline(Pipeline[JobSubmittedPipelineItem]):
         min_processing_interval: timedelta = timedelta(seconds=4),
         lock_timeout: timedelta = timedelta(seconds=40),
         heartbeat_trigger: timedelta = timedelta(seconds=20),
-        waiting_processing_interval: timedelta = timedelta(seconds=30),
         *,
         pipeline_hinter: PipelineHinterProtocol,
     ) -> None:
@@ -196,7 +203,6 @@ class JobSubmittedPipeline(Pipeline[JobSubmittedPipelineItem]):
             min_processing_interval=self._min_processing_interval,
             lock_timeout=self._lock_timeout,
             heartbeater=self._heartbeater,
-            waiting_processing_interval=waiting_processing_interval,
         )
         self.__workers = [
             JobSubmittedWorker(
@@ -233,7 +239,6 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
         lock_timeout: timedelta,
         heartbeater: Heartbeater[JobSubmittedPipelineItem],
         queue_check_delay: float = 1.0,
-        waiting_processing_interval: timedelta = timedelta(seconds=30),
     ) -> None:
         super().__init__(
             queue=queue,
@@ -243,11 +248,6 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
             heartbeater=heartbeater,
             queue_check_delay=queue_check_delay,
         )
-        self._waiting_processing_interval = waiting_processing_interval
-        """
-        How often a job that waits for capacity in the queue is processed again.
-        Released capacity wakes up the first waiting jobs earlier.
-        """
 
     @tracing.instrument_pipeline_task("JobSubmittedFetcher.fetch")
     async def fetch(self, limit: int) -> list[JobSubmittedPipelineItem]:
@@ -272,10 +272,15 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                         or_(
                             JobModel.skip_min_processing_interval == True,
                             and_(
-                                JobModel.wait_reason.is_(None),
+                                or_(
+                                    JobModel.wait_reason.is_(None),
+                                    # The lock of a waiting job was reset for a retry,
+                                    # so it is retried as soon as other jobs.
+                                    JobModel.lock_owner == JobSubmittedPipeline.__name__,
+                                ),
                                 JobModel.last_processed_at <= now - self._min_processing_interval,
                             ),
-                            JobModel.last_processed_at <= now - self._waiting_processing_interval,
+                            JobModel.last_processed_at <= now - _WAITING_JOB_PROCESSING_INTERVAL,
                             JobModel.last_processed_at == JobModel.submitted_at,
                         ),
                         or_(
@@ -290,12 +295,13 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                         ),
                     )
                     .order_by(
-                        # Runs that are not queued come first: they do not wait for capacity.
-                        # Queued tasks follow in the queue order. Positions are per project,
-                        # so tasks of different projects at the same position go by priority.
-                        RunModel.queue_position.is_not(None),
-                        RunModel.queue_position.asc(),
                         RunModel.priority.desc(),
+                        # Jobs waiting for capacity take it in the queue order.
+                        # Other jobs take turns, so that no job is left behind.
+                        case(
+                            (JobModel.wait_reason.is_not(None), RUN_QUEUED_AT),
+                            else_=JobModel.last_processed_at,
+                        ).asc(),
                         JobModel.last_processed_at.asc(),
                     )
                     .limit(limit)
@@ -653,13 +659,13 @@ async def _can_wait_for_capacity(
     Returns whether the job waits in the queue if there is no capacity for it,
     instead of failing with no capacity to be retried by `RunPipeline`.
 
-    Only the master job of a queued task waits, and only while its `retry` covers `no-capacity`.
+    Only the master job of a task waits, and only while its `retry` covers `no-capacity`.
     Other jobs of multi-node tasks still fail, so that a run does not hold the capacity
     of some nodes while waiting for the rest.
     """
     if isinstance(assignment, (_ExistingInstanceAssignment, _DeferSubmittedJobResult)):
         return False
-    if not is_queued_run(context.run_model) or context.job_model.job_num != 0:
+    if not is_queued_run_spec(context.run.run_spec) or context.job_model.job_num != 0:
         return False
     retry = context.job.job_spec.retry
     if retry is None:
@@ -669,12 +675,17 @@ async def _can_wait_for_capacity(
         replica_num=context.job_model.replica_num,
         job_num=context.job_model.job_num,
     )
-    deadline = get_capacity_wait_deadline(
+    retry_started_at = get_retry_started_at(
         retry=retry,
+        retry_event=RetryEvent.NO_CAPACITY,
         run_model=context.run_model,
         last_provisioned_at=last_provisioned_at,
     )
-    return deadline is not None and get_current_datetime() <= deadline
+    return retry_started_at is not None and not is_retry_duration_exceeded(
+        retry=retry,
+        retry_started_at=retry_started_at,
+        now=get_current_datetime(),
+    )
 
 
 async def _apply_assignment_result(

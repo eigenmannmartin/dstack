@@ -19,6 +19,7 @@ from dstack._internal.core.models.common import (
     validate_json_extra_ignore,
 )
 from dstack._internal.core.models.configurations import (
+    DevEnvironmentConfiguration,
     NodeGroup,
     ServiceConfiguration,
     TaskConfiguration,
@@ -341,46 +342,55 @@ class TestJobSubmittedFetcher:
             low_priority_job.id,
         ]
 
-    async def test_fetch_orders_queued_tasks_by_queue_position_after_other_runs(
+    async def test_fetch_orders_waiting_jobs_by_queue_and_others_by_last_processed_at(
         self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
     ):
+        project = await create_project(session=session)
         user = await create_user(session=session)
-        project = await create_project(session=session, owner=user)
-        other_project = await create_project(session=session, owner=user, name="other-project")
         repo = await create_repo(session=session, project_id=project.id)
-        other_repo = await create_repo(session=session, project_id=other_project.id)
         now = get_current_datetime()
         job_ids = {}
-        for run_name, run_project, run_repo, priority, queue_position in [
-            ("second", project, repo, 100, 1),
-            ("first", project, repo, 0, 0),
-            ("other-first", other_project, other_repo, 50, 0),
-            ("not-queued", project, repo, 0, None),
+        for run_name, priority, run_age, last_processed_ago, wait_reason in [
+            ("newer", 0, timedelta(minutes=1), timedelta(minutes=10), "Fleet is at capacity"),
+            ("older", 0, timedelta(minutes=2), timedelta(seconds=40), "Fleet is at capacity"),
+            (
+                "high-priority",
+                50,
+                timedelta(seconds=40),
+                timedelta(seconds=40),
+                "Fleet is at capacity",
+            ),
+            # A job of an old run that is processed again and again must not
+            # get ahead of a job of a new run that waits for its turn.
+            ("old-not-waiting", 0, timedelta(minutes=30), timedelta(seconds=5), None),
+            ("new-not-waiting", 0, timedelta(seconds=20), timedelta(seconds=10), None),
         ]:
             run = await create_run(
                 session=session,
-                project=run_project,
-                repo=run_repo,
+                project=project,
+                repo=repo,
                 user=user,
                 run_name=run_name,
                 priority=priority,
-                queue_position=queue_position,
+                submitted_at=now - run_age,
             )
             job = await create_job(
                 session=session,
                 run=run,
-                submitted_at=now - timedelta(minutes=1),
-                last_processed_at=now - timedelta(seconds=30),
+                submitted_at=now - run_age,
+                last_processed_at=now - last_processed_ago,
+                wait_reason=wait_reason,
             )
             job_ids[run_name] = job.id
 
-        items = await fetcher.fetch(limit=4)
+        items = await fetcher.fetch(limit=5)
 
         assert [item.id for item in items] == [
-            job_ids["not-queued"],
-            job_ids["other-first"],
-            job_ids["first"],
-            job_ids["second"],
+            job_ids["high-priority"],
+            job_ids["older"],
+            job_ids["newer"],
+            job_ids["new-not-waiting"],
+            job_ids["old-not-waiting"],
         ]
 
     async def test_fetch_processes_jobs_waiting_for_capacity_less_often(
@@ -389,12 +399,11 @@ class TestJobSubmittedFetcher:
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
-        run = await create_run(
-            session=session, project=project, repo=repo, user=user, queue_position=0
-        )
+        run = await create_run(session=session, project=project, repo=repo, user=user)
         now = get_current_datetime()
         submitted_at = now - timedelta(minutes=10)
-        recently_processed_waiting_job = await create_job(
+        # A recently processed waiting job is not fetched.
+        await create_job(
             session=session,
             run=run,
             submitted_at=submitted_at,
@@ -416,6 +425,23 @@ class TestJobSubmittedFetcher:
             wait_reason="Fleet is at capacity",
         )
         woken_waiting_job.skip_min_processing_interval = True
+        reset_waiting_job = await create_job(
+            session=session,
+            run=run,
+            submitted_at=submitted_at,
+            last_processed_at=now - timedelta(seconds=10),
+            wait_reason="Fleet is at capacity",
+        )
+        # A reset for retry keeps the owner and drops the token, see `_reset_job_lock_for_retry`.
+        reset_waiting_job.lock_owner = JobSubmittedPipeline.__name__
+        just_reset_waiting_job = await create_job(
+            session=session,
+            run=run,
+            submitted_at=submitted_at,
+            last_processed_at=now - timedelta(seconds=1),
+            wait_reason="Fleet is at capacity",
+        )
+        just_reset_waiting_job.lock_owner = JobSubmittedPipeline.__name__
         not_waiting_job = await create_job(
             session=session,
             run=run,
@@ -429,9 +455,9 @@ class TestJobSubmittedFetcher:
         assert {item.id for item in items} == {
             waiting_job.id,
             woken_waiting_job.id,
+            reset_waiting_job.id,
             not_waiting_job.id,
         }
-        assert recently_processed_waiting_job.id not in {item.id for item in items}
 
     async def test_fetch_retries_expired_same_owner_lock_and_respects_limit(
         self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
@@ -2829,6 +2855,7 @@ class TestJobSubmittedWorker:
         assert job.instance_id is None
         assert job.used_instance_id is None
         assert job.last_processed_at > previous_last_processed_at
+        assert not job.skip_min_processing_interval
         # lock_owner is intentionally preserved so the fetcher can distinguish
         # an in-progress lock from a reset that came from this pipeline
         assert job.lock_owner == JobSubmittedPipeline.__name__
@@ -3436,12 +3463,16 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         assert job.wait_reason == "Could not reuse any instance for this job"
 
     @pytest.mark.parametrize(
-        ("queue_position", "retry_on_events", "run_age"),
+        ("run_type", "retry_on_events", "run_age"),
         [
-            pytest.param(None, [RetryEvent.NO_CAPACITY], timedelta(), id="not-queued"),
-            pytest.param(0, None, timedelta(), id="no-retry"),
-            pytest.param(0, [RetryEvent.INTERRUPTION], timedelta(), id="no-capacity-not-retried"),
-            pytest.param(0, [RetryEvent.NO_CAPACITY], timedelta(hours=2), id="retry-exceeded"),
+            pytest.param("dev-environment", [RetryEvent.NO_CAPACITY], timedelta(), id="not-task"),
+            pytest.param("task", None, timedelta(), id="no-retry"),
+            pytest.param(
+                "task", [RetryEvent.INTERRUPTION], timedelta(), id="no-capacity-not-retried"
+            ),
+            pytest.param(
+                "task", [RetryEvent.NO_CAPACITY], timedelta(hours=2), id="retry-exceeded"
+            ),
         ],
     )
     async def test_fails_when_cannot_wait(
@@ -3449,7 +3480,7 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         test_db,
         session: AsyncSession,
         worker: JobSubmittedWorker,
-        queue_position: Optional[int],
+        run_type: str,
         retry_on_events: Optional[list[RetryEvent]],
         run_age: timedelta,
     ):
@@ -3461,7 +3492,7 @@ class TestJobSubmittedWorkerWaitsForCapacity:
             project=project,
             repo=repo,
             user=user,
-            queue_position=queue_position,
+            run_type=run_type,
             retry_on_events=retry_on_events,
             run_submitted_at=get_current_datetime() - run_age,
             wait_reason="Fleet is at capacity",
@@ -3475,6 +3506,103 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         assert job.termination_reason_message is not None
         assert "No matching fleet found" in job.termination_reason_message
         assert job.wait_reason is None
+
+    @pytest.mark.parametrize(
+        ("last_provisioned_ago", "waits"),
+        [
+            pytest.param(timedelta(minutes=30), True, id="within-retry-duration"),
+            pytest.param(timedelta(hours=2), False, id="retry-duration-exceeded"),
+        ],
+    )
+    async def test_waits_for_retry_duration_since_job_last_provisioned(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        last_provisioned_ago: timedelta,
+        waits: bool,
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run_spec = get_run_spec(
+            repo_id=repo.name,
+            configuration=TaskConfiguration(commands=["echo"]),
+            profile=Profile(
+                name="default",
+                retry=ProfileRetry(
+                    on_events=[RetryEvent.NO_CAPACITY, RetryEvent.INTERRUPTION],
+                    duration=Duration(3600),
+                ),
+            ),
+        )
+        now = get_current_datetime()
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_spec=run_spec,
+            submitted_at=now - timedelta(hours=3),
+        )
+        await create_job(
+            session=session,
+            run=run,
+            submission_num=0,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.INTERRUPTED_BY_NO_CAPACITY,
+            job_provisioning_data=get_job_provisioning_data(),
+            last_processed_at=now - last_provisioned_ago,
+        )
+        job = await create_job(session=session, run=run, submission_num=1)
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        if waits:
+            assert job.status == JobStatus.SUBMITTED
+            assert job.wait_reason is not None
+        else:
+            assert job.status == JobStatus.TERMINATING
+            assert (
+                job.termination_reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
+            )
+
+    async def test_keeps_lock_owner_when_lock_is_reset(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        instance = await create_instance(
+            session=session,
+            project=project,
+            fleet=fleet,
+            status=InstanceStatus.IDLE,
+        )
+        instance.lock_expires_at = get_current_datetime() + timedelta(minutes=1)
+        instance.lock_token = uuid.uuid4()
+        instance.lock_owner = "OtherPipeline"
+        await session.commit()
+        job = await _create_queued_task_job(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            wait_reason="Fleet is at capacity",
+        )
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.SUBMITTED
+        assert not job.instance_assigned
+        assert job.wait_reason == "Fleet is at capacity"
+        assert job.lock_token is None
+        # The fetcher retries the job after the usual interval, not the waiting interval.
+        assert job.lock_owner == JobSubmittedPipeline.__name__
+        assert not job.skip_min_processing_interval
 
     async def test_clears_wait_reason_when_assigned(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker
@@ -3512,7 +3640,7 @@ async def _create_queued_task_job(
     project,
     repo,
     user,
-    queue_position: Optional[int] = 0,
+    run_type: str = "task",
     retry_on_events: Optional[list[RetryEvent]] = [RetryEvent.NO_CAPACITY],
     run_submitted_at: Optional[datetime] = None,
     creation_policy: Optional[CreationPolicy] = None,
@@ -3521,9 +3649,13 @@ async def _create_queued_task_job(
     retry = None
     if retry_on_events is not None:
         retry = ProfileRetry(on_events=retry_on_events, duration=Duration(3600))
+    if run_type == "task":
+        configuration = TaskConfiguration(commands=["echo"])
+    else:
+        configuration = DevEnvironmentConfiguration(ide="vscode")
     run_spec = get_run_spec(
         repo_id=repo.name,
-        configuration=TaskConfiguration(commands=["echo"]),
+        configuration=configuration,
         profile=Profile(name="default", retry=retry, creation_policy=creation_policy),
     )
     run = await create_run(
@@ -3533,7 +3665,6 @@ async def _create_queued_task_job(
         user=user,
         run_spec=run_spec,
         submitted_at=run_submitted_at or get_current_datetime(),
-        queue_position=queue_position,
     )
     return await create_job(session=session, run=run, wait_reason=wait_reason)
 

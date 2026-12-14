@@ -252,6 +252,7 @@ declare interface IJobSpec {
     max_duration?: number;
     working_dir: string;
     probes?: IJobProbe[];
+    retry?: { on_events: string[]; duration: number } | null;
 }
 
 declare interface IGpu {
@@ -384,32 +385,14 @@ declare interface IRun {
     next_triggered_at?: string | null;
 }
 
-declare interface IQueuedRunRetry {
-    on_events: string[];
-    duration: number;
-    resubmission_attempt: number;
-    next_resubmission_at?: string | null;
-    deadline?: string | null;
-}
-
 declare interface IQueuedRun {
     position: number;
-    priority: number;
     run: IRun;
-    waiting_since: string;
     wait_reason?: string | null;
-    retry?: IQueuedRunRetry | null;
 }
 
 declare type TQueueRequestParams = {
     project_name: IProject['project_name'];
-};
-
-declare type TMoveRunInQueueRequestParams = {
-    project_name: IProject['project_name'];
-    run_name: string;
-    before_run_name?: string;
-    after_run_name?: string;
 };
 
 declare interface IMetricsItem {

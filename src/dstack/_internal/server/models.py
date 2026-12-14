@@ -449,13 +449,6 @@ class RunModel(PipelineModelMixin, BaseModel):
     run_spec: Mapped[str] = mapped_column(Text)
     service_spec: Mapped[Optional[str]] = mapped_column(Text)
     priority: Mapped[int] = mapped_column(Integer, default=0)
-    queue_position: Mapped[Optional[int]] = mapped_column(Integer)
-    """`queue_position` orders the task runs of a project in the queue, lowest first.
-    It is set only for tasks: on submission from `priority`, then by moving the run in the queue.
-    Positions are comparable only among the active runs of a project; finished runs keep stale
-    positions. `None` for other run types and for tasks submitted before the queue was introduced.
-    See `services/runs/queue.py`.
-    """
     deployment_num: Mapped[int] = mapped_column(Integer)
     desired_replica_count: Mapped[int] = mapped_column(Integer)
     desired_replica_counts: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

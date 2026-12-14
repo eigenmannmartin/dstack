@@ -719,36 +719,15 @@ class Run(CoreModel):
         )
 
 
-class QueuedRunRetry(CoreModel):
-    """The `retry` policy of a queued run and how far the run has got with it."""
-
-    on_events: List[RetryEvent]
-    duration: int
-    """The maximum period of retrying the run, in seconds."""
-    resubmission_attempt: int
-    """How many times in a row the run has been resubmitted after failures."""
-    next_resubmission_at: Optional[datetime] = None
-    """When a pending run is resubmitted. `None` if the run is not pending."""
-    deadline: Optional[datetime] = None
-    """When the run stops waiting for capacity and fails if it has not started.
-    `None` if `no-capacity` is not retried."""
-
-
 class QueuedRun(CoreModel):
     """A task run that waits in the queue of its project."""
 
     position: int
     """The position of the run in the queue of its project, starting from 1."""
-    priority: int
     run: Run
-    waiting_since: datetime
-    """Since when the run waits to start: since its job last ran if it has run,
-    otherwise since the run was submitted or, for scheduled runs, triggered."""
     wait_reason: Optional[str] = None
     """Why the run could not get capacity on the last attempt.
     `None` if the run has not been tried yet or waits to be resubmitted."""
-    retry: Optional[QueuedRunRetry] = None
-    """`None` if the run is not retried."""
 
 
 class JobPlan(CoreModel):

@@ -1,7 +1,7 @@
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
 from dstack._internal.core.errors import ServerError
@@ -41,7 +41,6 @@ from dstack._internal.server.services.runs.replicas import (
 )
 from dstack._internal.server.services.runs.retry import (
     get_retry_started_at,
-    is_retry_duration_exceeded,
     load_last_provisioned_at,
 )
 from dstack._internal.utils.common import get_current_datetime
@@ -232,12 +231,11 @@ async def _analyze_active_run_replica(
             continue
 
         if _job_needs_retry_evaluation(job_model):
-            retry = get_job_spec(job_model).retry
-            retry_started_at = await _get_job_retry_started_at(run_model, job_model)
-            if retry is None or retry_started_at is None:
+            current_duration = await _should_retry_job(run_model, job_model)
+            if current_duration is None:
                 contributed_statuses.add(RunStatus.FAILED)
                 termination_reasons.add(RunTerminationReason.JOB_FAILED)
-            elif is_retry_duration_exceeded(retry, retry_started_at, get_current_datetime()):
+            elif _is_retry_duration_exceeded(job_model, current_duration):
                 contributed_statuses.add(RunStatus.FAILED)
                 termination_reasons.add(RunTerminationReason.RETRY_LIMIT_EXCEEDED)
             else:
@@ -306,12 +304,12 @@ def _job_needs_retry_evaluation(job_model: JobModel) -> bool:
     )
 
 
-async def _get_job_retry_started_at(
+async def _should_retry_job(
     run_model: RunModel,
     job_model: JobModel,
-) -> Optional[datetime]:
+) -> Optional[timedelta]:
     """
-    Returns when retrying the failed job started, or `None` if its failure is not retried.
+    Checks if the job should be retried and returns the elapsed retry duration.
 
     For `no-capacity`, retry is limited by the age of the current run. Once the
     job has already provisioned, retry is limited by the time since the latest
@@ -325,12 +323,22 @@ async def _get_job_retry_started_at(
         replica_num=job_model.replica_num,
         job_num=job_model.job_num,
     )
-    return get_retry_started_at(
+    retry_started_at = get_retry_started_at(
         retry=job_spec.retry,
         retry_event=job_model.termination_reason.to_retry_event(),
         run_model=run_model,
         last_provisioned_at=last_provisioned_at,
     )
+    if retry_started_at is None:
+        return None
+    return get_current_datetime() - retry_started_at
+
+
+def _is_retry_duration_exceeded(job_model: JobModel, current_duration: timedelta) -> bool:
+    job_spec = get_job_spec(job_model)
+    if job_spec.retry is None:
+        return True
+    return current_duration > timedelta(seconds=job_spec.retry.duration)
 
 
 def _get_active_run_transition(

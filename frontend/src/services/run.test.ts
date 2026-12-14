@@ -6,10 +6,6 @@ import { runApi } from './run';
 jest.mock('api', () => ({
     API: {
         RUNS: { LIST: () => 'http://localhost/api/runs/list' },
-        PROJECTS: {
-            RUNS_LIST_QUEUE: (projectName: string) => `http://localhost/api/project/${projectName}/runs/list_queue`,
-            RUNS_MOVE_IN_QUEUE: (projectName: string) => `http://localhost/api/project/${projectName}/runs/move_in_queue`,
-        },
     },
 }));
 
@@ -102,73 +98,5 @@ describe('Models of runs', () => {
 
         expect(await getModelRuns({ only_active: true })).toEqual([runs[999].id, runs[1000].id]);
         expect(await getModelRuns({})).toEqual([runs[999].id]);
-    });
-});
-
-describe('Queue', () => {
-    let store: ReturnType<typeof createStore>;
-    let fetchMock: jest.SpyInstance;
-    let queue: string[];
-
-    const toQueuedRuns = (runNames: string[]) =>
-        runNames.map(
-            (runName, index) =>
-                ({
-                    position: index + 1,
-                    priority: 0,
-                    run: { id: `id-${runName}`, project_name: 'main', run_spec: { run_name: runName } },
-                    waiting_since: '2026-12-14T10:00:00+00:00',
-                }) as IQueuedRun,
-        );
-
-    const getQueueRunNames = (runs: IQueuedRun[] | undefined) => runs?.map(({ run }) => run.run_spec.run_name);
-
-    beforeEach(() => {
-        store = createStore();
-        queue = ['first', 'second', 'third'];
-        fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-            const request = input as Request;
-
-            if (request.url.endsWith('/move_in_queue')) {
-                const { run_name, before_run_name } = await request.json();
-
-                queue = queue.filter((runName) => runName !== run_name);
-                queue.splice(queue.indexOf(before_run_name), 0, run_name);
-            }
-
-            return new Response(JSON.stringify(toQueuedRuns(queue)), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' },
-            });
-        });
-    });
-
-    afterEach(() => {
-        store.dispatch(runApi.util.resetApiState());
-        fetchMock.mockRestore();
-    });
-
-    test('moving a run puts the queue the server answers into the cached queue', async () => {
-        const subscription = store.dispatch(runApi.endpoints.getQueue.initiate({ project_name: 'main' }));
-        await subscription.unwrap();
-
-        await store
-            .dispatch(
-                runApi.endpoints.moveRunInQueue.initiate({
-                    project_name: 'main',
-                    run_name: 'third',
-                    before_run_name: 'first',
-                }),
-            )
-            .unwrap();
-        // The cached queue is replaced once the mutation's lifecycle sees the answer
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        const { data } = runApi.endpoints.getQueue.select({ project_name: 'main' })(store.getState());
-        expect(getQueueRunNames(data)).toEqual(['third', 'first', 'second']);
-        // The queue is not requested again
-        expect(fetchMock).toHaveBeenCalledTimes(2);
-
-        subscription.unsubscribe();
     });
 });

@@ -347,26 +347,24 @@ it does not block other runs with lower priority from scheduling.
 
 #### Queue
 
-The tasks of a project wait to start in the project's queue.
-A submitted task is placed after the waiting tasks with the same or higher `priority`,
-and `dstack` tries to start tasks in the queue order.
-A task that cannot start yet does not block the tasks after it from starting
-if there is capacity for them.
+The tasks of a project wait to start in the project's queue: in the order of their `priority`,
+then of their submission time. A task that cannot start yet does not block the tasks after it from
+starting if there is capacity for them. To see the queue, open the `Queue` page under `Runs` in the UI.
+To move a waiting task, change its `priority` and run `dstack apply` again.
 
-Project managers can reorder the queue on the `Queue` page of the UI.
-Changing the `priority` of a waiting task with `dstack apply` places the task in the queue again.
-
-If the task's `retry` includes `no-capacity`, the task stays in the queue while there is no capacity for it
-instead of failing to start and being resubmitted.
-It is tried again when an instance of the project is released, and otherwise every 30 seconds,
+If the task's `retry` includes `no-capacity`, the task waits in the queue while none of its fleets has
+an idle instance for it and none can add one, e.g. an SSH fleet or a fleet at its `nodes` maximum.
+It is tried again when a job of the project releases an instance, and otherwise every 30 seconds,
 until the retry `duration` passes. The run shows the `waiting` status meanwhile.
+If a fleet can add an instance but the backends have no capacity for it, the task fails to start and is
+resubmitted according to its `retry` policy, and the run shows the `retrying` status.
 Without `retry` on `no-capacity`, the task fails if there is no capacity when its turn comes.
 
 ??? info "Multi-node tasks"
     Only the master job of a multi-node task waits in the queue. If there is capacity for the master job
     but not for the other jobs, the run fails to start and is resubmitted according to its `retry` policy.
 
-The queue state is also exported as [Prometheus metrics](metrics.md#queue).
+The number of waiting tasks and how long they wait are also exported as [Prometheus metrics](metrics.md#queue).
 
 ## Ports
 

@@ -99,6 +99,80 @@ class TestRunActiveWorker:
         assert run.status == RunStatus.PROVISIONING
         assert run.lock_token is None
 
+    async def test_keeps_last_processed_at_of_jobs_waiting_for_capacity(
+        self, test_db, session: AsyncSession, worker: RunWorker
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            status=RunStatus.SUBMITTED,
+        )
+        last_processed_at = get_current_datetime() - timedelta(seconds=20)
+        waiting_job = await create_job(
+            session=session,
+            run=run,
+            last_processed_at=last_processed_at,
+            wait_reason="Fleet is at capacity",
+        )
+        other_job = await create_job(
+            session=session,
+            run=run,
+            job_num=1,
+            last_processed_at=last_processed_at,
+            waiting_master_job=True,
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(waiting_job)
+        await session.refresh(other_job)
+        # `JobSubmittedPipeline` processes waiting jobs again on an interval since
+        # `last_processed_at`, so processing the run must not move it.
+        assert waiting_job.last_processed_at == last_processed_at
+        assert waiting_job.lock_token is None
+        assert other_job.last_processed_at > last_processed_at
+        assert other_job.lock_token is None
+
+    async def test_keeps_last_processed_at_of_waiting_jobs_on_in_place_update(
+        self, test_db, session: AsyncSession, worker: RunWorker
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        # A priority change with `dstack apply` bumps `deployment_num` in place
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            status=RunStatus.SUBMITTED,
+            deployment_num=1,
+        )
+        last_processed_at = get_current_datetime() - timedelta(seconds=20)
+        waiting_job = await create_job(
+            session=session,
+            run=run,
+            deployment_num=0,
+            last_processed_at=last_processed_at,
+            wait_reason="Fleet is at capacity",
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(waiting_job)
+        assert waiting_job.deployment_num == 1
+        assert waiting_job.last_processed_at == last_processed_at
+        assert waiting_job.lock_token is None
+
     async def test_transitions_provisioning_to_running(
         self, test_db, session: AsyncSession, worker: RunWorker
     ) -> None:

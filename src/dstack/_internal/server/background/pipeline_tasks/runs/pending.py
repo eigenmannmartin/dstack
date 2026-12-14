@@ -1,6 +1,7 @@
 import json
 import uuid
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Optional
 
 from dstack._internal.core.models.configurations import ServiceConfiguration
@@ -13,7 +14,6 @@ from dstack._internal.server.background.pipeline_tasks.runs.common import (
 )
 from dstack._internal.server.models import JobModel, RunModel
 from dstack._internal.server.services.runs import gateway_registration_failed
-from dstack._internal.server.services.runs.retry import get_resubmission_delay
 from dstack._internal.utils.common import get_current_datetime
 from dstack._internal.utils.logging import get_logger
 
@@ -131,4 +131,23 @@ def _is_ready_for_resubmission(run_model: RunModel) -> bool:
         return True
     last_processed_at = max(job.last_processed_at for job in run_model.jobs)
     duration_since_processing = get_current_datetime() - last_processed_at
-    return duration_since_processing >= get_resubmission_delay(run_model.resubmission_attempt)
+    return duration_since_processing >= _get_retry_delay(run_model.resubmission_attempt)
+
+
+# We use exponentially increasing retry delays for pending runs.
+# This prevents creation of too many job submissions for runs stuck in pending,
+# e.g. when users set retry for a long period without capacity.
+_PENDING_RETRY_DELAYS = [
+    timedelta(seconds=15),
+    timedelta(seconds=30),
+    timedelta(minutes=1),
+    timedelta(minutes=2),
+    timedelta(minutes=5),
+    timedelta(minutes=10),
+]
+
+
+def _get_retry_delay(resubmission_attempt: int) -> timedelta:
+    if resubmission_attempt - 1 < len(_PENDING_RETRY_DELAYS):
+        return _PENDING_RETRY_DELAYS[resubmission_attempt - 1]
+    return _PENDING_RETRY_DELAYS[-1]

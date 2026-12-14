@@ -33,7 +33,7 @@ export const runApi = createApi({
         prepareHeaders: fetchBaseQueryHeaders,
     }),
 
-    tagTypes: ['Runs', 'Models', 'Metrics', 'Queue'],
+    tagTypes: ['Runs', 'Models', 'Metrics'],
 
     endpoints: (builder) => ({
         getRuns: builder.query<IRun[], TRunsRequestParams>({
@@ -138,26 +138,9 @@ export const runApi = createApi({
                 method: 'POST',
             }),
 
-            providesTags: (result, error, { project_name }) => [{ type: 'Queue' as const, id: project_name }],
-        }),
-
-        moveRunInQueue: builder.mutation<IQueuedRun[], TMoveRunInQueueRequestParams>({
-            query: ({ project_name, ...body }) => ({
-                url: API.PROJECTS.RUNS_MOVE_IN_QUEUE(project_name),
-                method: 'POST',
-                body,
-            }),
-
-            // The server answers with the reordered queue, which replaces the cached one
-            async onQueryStarted({ project_name }, { dispatch, queryFulfilled }) {
-                try {
-                    const { data } = await queryFulfilled;
-                    dispatch(runApi.util.updateQueryData('getQueue', { project_name }, () => data));
-                    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                } catch (e) {
-                    // The page shows the error
-                }
-            },
+            // Stopping a run invalidates its tag, so the queue is refetched
+            providesTags: (result) =>
+                result ? result.map(({ run }) => ({ type: 'Runs' as const, id: run.run_spec.run_name })) : [],
         }),
 
         getModels: builder.query<IModelExtended[], TModelsRequestParams>({
@@ -233,5 +216,4 @@ export const {
     useGetModelsQuery,
     useGetMetricsQuery,
     useGetQueueQuery,
-    useMoveRunInQueueMutation,
 } = runApi;

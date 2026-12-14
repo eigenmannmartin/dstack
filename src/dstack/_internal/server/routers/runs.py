@@ -20,14 +20,9 @@ from dstack._internal.server.schemas.runs import (
     GetRunPlanRequest,
     GetRunRequest,
     ListRunsRequest,
-    MoveRunInQueueRequest,
     StopRunsRequest,
 )
-from dstack._internal.server.security.permissions import (
-    Authenticated,
-    ProjectManager,
-    ProjectMember,
-)
+from dstack._internal.server.security.permissions import Authenticated, ProjectMember
 from dstack._internal.server.services import runs, users
 from dstack._internal.server.services.pipelines import PipelineHinterProtocol, get_pipeline_hinter
 from dstack._internal.server.utils.routers import (
@@ -242,34 +237,6 @@ async def list_queued_runs(
     """
     _, project = user_project
     queued_runs = await runs.list_queued_runs(session=session, project=project)
-    for queued_run in queued_runs:
-        patch_run(queued_run.run, client_version)
-    return CustomJSONResponse(queued_runs)
-
-
-@project_router.post(
-    "/move_in_queue", response_model=List[QueuedRun], summary="Move a run in the queue"
-)
-async def move_run_in_queue(
-    body: MoveRunInQueueRequest,
-    session: AsyncSession = Depends(get_session),
-    user_project: Tuple[UserModel, ProjectModel] = Depends(ProjectManager()),
-    client_version: Optional[Version] = Depends(get_client_version),
-):
-    """
-    Places the run right before `before_run_name` or right after `after_run_name`
-    in the queue of the project. Returns the queue.
-    Requires the project admin or manager role.
-    """
-    user, project = user_project
-    queued_runs = await runs.move_queued_run(
-        session=session,
-        user=user,
-        project=project,
-        run_name=body.run_name,
-        before_run_name=body.before_run_name,
-        after_run_name=body.after_run_name,
-    )
     for queued_run in queued_runs:
         patch_run(queued_run.run, client_version)
     return CustomJSONResponse(queued_runs)

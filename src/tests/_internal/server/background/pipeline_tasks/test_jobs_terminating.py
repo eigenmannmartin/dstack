@@ -1092,7 +1092,6 @@ class TestJobTerminatingWorker:
                 repo=run_repo,
                 user=user,
                 run_name=run_name,
-                queue_position=0,
             )
             waiting_jobs[run_name] = await create_job(
                 session=session, run=queued_run, wait_reason=wait_reason
@@ -1124,6 +1123,62 @@ class TestJobTerminatingWorker:
             "other-project-waiting": False,
         }
         cast(Mock, worker._pipeline_hinter.hint_fetch).assert_any_call(JobModel.__name__)
+
+    async def test_wakes_jobs_waiting_for_capacity_when_volumes_detach(
+        self, test_db, session: AsyncSession, worker: JobTerminatingWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        volume = await create_volume(
+            session=session,
+            project=project,
+            user=user,
+            status=VolumeStatus.ACTIVE,
+            backend=BackendType.AWS,
+            volume_provisioning_data=get_volume_provisioning_data(),
+        )
+        instance = await create_instance(
+            session=session,
+            project=project,
+            status=InstanceStatus.IDLE,
+            volumes=[volume],
+        )
+        repo = await create_repo(session=session, project_id=project.id)
+        run = await create_run(session=session, project=project, repo=repo, user=user)
+        job = await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.TERMINATING,
+            termination_reason=JobTerminationReason.TERMINATED_BY_USER,
+            job_provisioning_data=get_job_provisioning_data(dockerized=False),
+            instance=instance,
+        )
+        # The job released the instance on an earlier pass and waits for its volumes to detach.
+        job.instance_id = None
+        job.used_instance_id = instance.id
+        job.volumes_detached_at = get_current_datetime() - timedelta(seconds=10)
+        queued_run = await create_run(
+            session=session, project=project, repo=repo, user=user, run_name="queued"
+        )
+        waiting_job = await create_job(
+            session=session, run=queued_run, wait_reason="Fleet is at capacity"
+        )
+        _lock_job(job)
+        await session.commit()
+
+        backend_mock = Mock()
+        with patch(
+            "dstack._internal.server.services.backends.cache.lease_project_backend_by_type",
+            mock_lease(backend_mock),
+        ):
+            backend_mock.compute.return_value = Mock(spec=ComputeMockSpec)
+            backend_mock.compute.return_value.is_volume_detached.return_value = True
+            await worker.process(_job_to_pipeline_item(job))
+
+        await session.refresh(job)
+        assert job.status == JobStatus.TERMINATED
+        await session.refresh(waiting_job)
+        assert waiting_job.skip_min_processing_interval
 
     async def test_terminates_job(
         self, test_db, session: AsyncSession, worker: JobTerminatingWorker

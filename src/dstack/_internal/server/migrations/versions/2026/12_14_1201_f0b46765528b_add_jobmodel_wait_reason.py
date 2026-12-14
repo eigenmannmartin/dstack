@@ -1,7 +1,7 @@
 """Add JobModel.wait_reason
 
 Revision ID: f0b46765528b
-Revises: c7f683c51696
+Revises: e4a1c9f2b7d3
 Create Date: 2026-12-14 12:01:00.000000+00:00
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "f0b46765528b"
-down_revision = "c7f683c51696"
+down_revision = "e4a1c9f2b7d3"
 branch_labels = None
 depends_on = None
 

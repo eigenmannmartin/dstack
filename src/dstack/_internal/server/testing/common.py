@@ -410,7 +410,6 @@ async def create_run(
     resubmission_attempt: int = 0,
     next_triggered_at: Optional[datetime] = None,
     last_processed_at: Optional[datetime] = None,
-    queue_position: Optional[int] = None,
 ) -> RunModel:
     if run_name is None:
         run_name = "test-run"
@@ -438,7 +437,6 @@ async def create_run(
         last_processed_at=last_processed_at,
         jobs=[],
         priority=priority,
-        queue_position=queue_position,
         deployment_num=deployment_num,
         desired_replica_count=1,
         resubmission_attempt=resubmission_attempt,
