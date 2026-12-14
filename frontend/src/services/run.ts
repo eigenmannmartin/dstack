@@ -33,7 +33,7 @@ export const runApi = createApi({
         prepareHeaders: fetchBaseQueryHeaders,
     }),
 
-    tagTypes: ['Runs', 'Models', 'Metrics'],
+    tagTypes: ['Runs', 'Models', 'Metrics', 'Queue'],
 
     endpoints: (builder) => ({
         getRuns: builder.query<IRun[], TRunsRequestParams>({
@@ -132,6 +132,34 @@ export const runApi = createApi({
             },
         }),
 
+        getQueue: builder.query<IQueuedRun[], TQueueRequestParams>({
+            query: ({ project_name }) => ({
+                url: API.PROJECTS.RUNS_LIST_QUEUE(project_name),
+                method: 'POST',
+            }),
+
+            providesTags: (result, error, { project_name }) => [{ type: 'Queue' as const, id: project_name }],
+        }),
+
+        moveRunInQueue: builder.mutation<IQueuedRun[], TMoveRunInQueueRequestParams>({
+            query: ({ project_name, ...body }) => ({
+                url: API.PROJECTS.RUNS_MOVE_IN_QUEUE(project_name),
+                method: 'POST',
+                body,
+            }),
+
+            // The server answers with the reordered queue, which replaces the cached one
+            async onQueryStarted({ project_name }, { dispatch, queryFulfilled }) {
+                try {
+                    const { data } = await queryFulfilled;
+                    dispatch(runApi.util.updateQueryData('getQueue', { project_name }, () => data));
+                    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+                } catch (e) {
+                    // The page shows the error
+                }
+            },
+        }),
+
         getModels: builder.query<IModelExtended[], TModelsRequestParams>({
             // TODO: List models on the server. The runs list can't tell the runs that have a model,
             // so the browser reads runs page by page and keeps those with a model: every active run,
@@ -204,4 +232,6 @@ export const {
     useDeleteRunsMutation,
     useGetModelsQuery,
     useGetMetricsQuery,
+    useGetQueueQuery,
+    useMoveRunInQueueMutation,
 } = runApi;

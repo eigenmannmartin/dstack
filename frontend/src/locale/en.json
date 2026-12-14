@@ -90,7 +90,8 @@
         "instances": "Instances",
         "offers": "Offers",
         "events": "Events",
-        "presets": "Presets"
+        "presets": "Presets",
+        "queue": "Queue"
     },
 
     "backend": {
@@ -499,6 +500,29 @@
     },
     "runs": {
         "launch_button": "Launch",
+        "queue": {
+            "title": "Queue",
+            "description": "Tasks that wait to start in the project's queue, in the order dstack tries to start them. Project managers can reorder the queue.",
+            "position": "#",
+            "wait_reason": "Reason",
+            "waiting": "Waiting",
+            "retry": "Retry",
+            "no_retry": "No retry",
+            "resubmission_attempt": "Attempt",
+            "next_resubmission_at": "Next attempt",
+            "deadline": "Retry until",
+            "move_top": "Top",
+            "move_up": "Up",
+            "move_down": "Down",
+            "move_bottom": "Bottom",
+            "move_not_allowed": "Only project managers can reorder the queue",
+            "select_project_placeholder": "Select a project",
+            "no_projects": "No projects",
+            "select_project_title": "Select a project",
+            "select_project_text": "Select a project to see its queue.",
+            "empty_message_title": "No queued tasks",
+            "empty_message_text": "Submitted tasks wait here until they start."
+        },
         "launch_page": {
             "title": "Launch",
             "select_project": "Select a project to see how to launch a run.",

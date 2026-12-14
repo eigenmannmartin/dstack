@@ -90,6 +90,8 @@ export const API = {
         RUNS_DELETE: (projectName: IProject['project_name']) => `${API.PROJECTS.RUNS(projectName)}/delete`,
         RUNS_STOP: (projectName: IProject['project_name']) => `${API.PROJECTS.RUNS(projectName)}/stop`,
         RUNS_APPLY: (projectName: IProject['project_name']) => `${API.PROJECTS.RUNS(projectName)}/apply`,
+        RUNS_LIST_QUEUE: (projectName: IProject['project_name']) => `${API.PROJECTS.RUNS(projectName)}/list_queue`,
+        RUNS_MOVE_IN_QUEUE: (projectName: IProject['project_name']) => `${API.PROJECTS.RUNS(projectName)}/move_in_queue`,
 
         // Logs
         LOGS: (projectName: IProject['project_name']) => `${API.BASE()}/project/${projectName}/logs/poll`,

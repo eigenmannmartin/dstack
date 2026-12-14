@@ -45,6 +45,7 @@ import {
     RunDetails,
     RunDetailsPage,
     RunList,
+    RunQueue,
 } from 'pages/Runs';
 import { RunInspect } from 'pages/Runs/Details/Inspect';
 import { JobDetailsPage } from 'pages/Runs/Details/Jobs/Details';
@@ -220,6 +221,11 @@ export const router = createBrowserRouter([
             {
                 path: ROUTES.RUNS.LIST,
                 element: <RunList />,
+            },
+
+            {
+                path: ROUTES.RUNS.QUEUE,
+                element: <RunQueue />,
             },
 
             {
