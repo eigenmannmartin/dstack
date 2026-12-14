@@ -845,6 +845,28 @@ async def _apply_assignment_result(
                 await _mark_job_processed(session=session, job_model=job_model)
                 return
 
+            other_job_models: list[JobModel] = []
+            if assignment.assign_node_group:
+                # Loaded before the instances are locked, so that nothing is awaited
+                # between locking the instances and assigning them.
+                node_group_job_models = await _load_node_group_job_models(
+                    session=session,
+                    jobs=[
+                        job
+                        for job in context.jobs_to_provision
+                        if job.job_spec.job_num != context.job.job_spec.job_num
+                    ],
+                )
+                if node_group_job_models is None:
+                    logger.debug(
+                        "%s: other jobs of the node group no longer wait for instances",
+                        fmt(context.job_model),
+                    )
+                    job_model.wait_reason = None
+                    await _mark_job_processed(session=session, job_model=job_model)
+                    return
+                other_job_models = node_group_job_models
+
             fleet_model = await _lock_assignment_fleet_for_existing_instance_assignment(
                 exit_stack=exit_stack,
                 session=session,
@@ -882,13 +904,7 @@ async def _apply_assignment_result(
                     fleet_model=fleet_model,
                     master_instance_offer=current_instance_offers[0],
                 )
-                other_job_models = None
-                if len(node_group_instance_offers) == len(context.jobs_to_provision):
-                    other_job_models = await _load_node_group_job_models(
-                        session=session,
-                        jobs=[job for job, _, _ in node_group_instance_offers[1:]],
-                    )
-                if other_job_models is None:
+                if len(node_group_instance_offers) < len(context.jobs_to_provision):
                     # Like the vanished offers above: the instances are taken or locked by now.
                     # Unlike there, the job is unlocked fully, and does not wait for capacity:
                     # with many nodes, other pipelines may lock one of the instances on many
@@ -901,11 +917,10 @@ async def _apply_assignment_result(
                     job_model.wait_reason = None
                     await _mark_job_processed(session=session, job_model=job_model)
                     return
+                other_job_models_by_job_num = {m.job_num: m for m in other_job_models}
                 job_instance_offers.extend(
-                    (other_job_model, instance_model, offer)
-                    for other_job_model, (_, instance_model, offer) in zip(
-                        other_job_models, node_group_instance_offers[1:]
-                    )
+                    (other_job_models_by_job_num[job.job_spec.job_num], instance_model, offer)
+                    for job, instance_model, offer in node_group_instance_offers[1:]
                 )
             for assigned_job_model, instance_model, current_offer in job_instance_offers:
                 _assign_instance_to_job(
