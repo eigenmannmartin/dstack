@@ -3642,6 +3642,73 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         assert job.instance is not None and job.instance.id == instance.id
         assert job.wait_reason is None
 
+    async def test_clears_wait_reason_when_new_instance_is_created(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        job = await _create_queued_task_job(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            wait_reason="Fleet is at capacity",
+        )
+
+        offer = get_instance_offer_with_availability(backend=BackendType.AWS)
+        backend_mock = Mock()
+        backend_mock.TYPE = BackendType.AWS
+        backend_mock.compute.return_value.get_offers.return_value = [offer]
+        with patch(
+            "dstack._internal.server.services.backends.cache.lease_project_backends",
+            mock_lease([backend_mock]),
+        ):
+            await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.SUBMITTED
+        assert job.instance_assigned
+        assert job.instance is not None and job.instance.fleet_id == fleet.id
+        assert job.wait_reason is None
+
+    async def test_fails_other_jobs_of_multinode_task_instead_of_waiting(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
+        instances = await _create_idle_instances(session=session, fleet=fleet, count=2)
+        master_job, worker_job = await _create_node_group_jobs(
+            session=session, project=project, repo=repo, user=user, nodes=2
+        )
+        # The master job runs on one instance, and another run took the other one.
+        master_job.status = JobStatus.RUNNING
+        master_job.instance = instances[0]
+        master_job.instance_assigned = True
+        master_job.job_provisioning_data = instances[0].job_provisioning_data
+        worker_job.waiting_master_job = False
+        for instance in instances:
+            instance.status = InstanceStatus.BUSY
+            instance.busy_blocks = 1
+        run_model = await session.get_one(RunModel, master_job.run_id)
+        run_model.fleet_id = fleet.id
+        await session.commit()
+
+        await _process_job(session=session, worker=worker, job_model=worker_job)
+
+        # Only the master job waits, so that the run does not hold some nodes
+        # while it waits for the rest. `RunPipeline` retries the whole run.
+        worker_job = await _get_job(session, worker_job.id)
+        assert worker_job.status == JobStatus.TERMINATING
+        assert (
+            worker_job.termination_reason
+            == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
+        )
+        assert worker_job.wait_reason is None
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)

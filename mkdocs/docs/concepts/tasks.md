@@ -348,8 +348,9 @@ it does not block other runs with lower priority from scheduling.
 #### Queue
 
 The tasks of a project wait to start in the project's queue: in the order of their `priority`,
-then of their submission time. A task that cannot start yet does not block the tasks after it from
-starting if there is capacity for them. To see the queue, open the `Queue` page under `Runs` in the UI.
+then of their submission time, or the time a scheduled task was last triggered. A task that cannot
+start yet does not block the tasks after it from starting if there is capacity for them. To see the
+queue, open the `Queue` page under `Runs` in the UI.
 To move a waiting task, change its `priority` and run `dstack apply` again.
 
 If the task's `retry` includes `no-capacity`, the task waits in the queue while none of its fleets has

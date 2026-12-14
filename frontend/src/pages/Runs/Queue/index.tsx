@@ -35,14 +35,15 @@ export const RunQueue: React.FC = () => {
 
     const projectName = selectedProject?.value ?? '';
 
-    const { data, isLoading, isFetching, refetch } = useGetQueueQuery(
+    // `currentData` is cleared when the project changes, unlike `data`, which keeps the previous project's queue.
+    const { currentData, isFetching, refetch } = useGetQueueQuery(
         { project_name: projectName },
         { skip: !projectName, pollingInterval: QUEUE_POLLING_INTERVAL_MS },
     );
     const { stopRuns, isStopping } = useStopRuns();
     const { columns } = useColumnsDefinitions();
 
-    const queue = (projectName && data) || [];
+    const queue = (projectName && currentData) || [];
 
     const { items, actions, collectionProps } = useCollection(queue, {
         filtering: {
@@ -70,14 +71,14 @@ export const RunQueue: React.FC = () => {
             variant="full-page"
             columnDefinitions={columns}
             items={items}
-            loading={isLoading}
+            loading={Boolean(projectName) && !currentData && isFetching}
             loadingText={t('common.loading')}
             selectionType="multi"
             stickyHeader={true}
             header={
                 <Header
                     variant="awsui-h1-sticky"
-                    counter={projectName && data ? `(${data.length})` : undefined}
+                    counter={projectName && currentData ? `(${currentData.length})` : undefined}
                     description={t('runs.queue.description')}
                     actions={
                         <SpaceBetween size="xs" direction="horizontal">

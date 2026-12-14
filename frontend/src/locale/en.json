@@ -502,7 +502,7 @@
         "launch_button": "Launch",
         "queue": {
             "title": "Queue",
-            "description": "Tasks that wait to start in the project, in the order dstack tries to start them: by priority, then by submission time.",
+            "description": "Tasks that wait to start in the project, in the order dstack tries to start them: by priority, then by the time they were submitted or, if scheduled, last triggered.",
             "position": "#",
             "retry": "Retry",
             "no_retry": "No retry",
