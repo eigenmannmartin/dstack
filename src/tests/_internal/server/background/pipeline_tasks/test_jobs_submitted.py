@@ -342,7 +342,7 @@ class TestJobSubmittedFetcher:
             low_priority_job.id,
         ]
 
-    async def test_fetch_orders_waiting_jobs_by_queue_and_others_by_last_processed_at(
+    async def test_fetch_orders_woken_waiting_jobs_by_queue_and_others_by_last_processed_at(
         self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
     ):
         project = await create_project(session=session)
@@ -350,20 +350,15 @@ class TestJobSubmittedFetcher:
         repo = await create_repo(session=session, project_id=project.id)
         now = get_current_datetime()
         job_ids = {}
-        for run_name, priority, run_age, last_processed_ago, wait_reason in [
-            ("newer", 0, timedelta(minutes=1), timedelta(minutes=10), "Fleet is at capacity"),
-            ("older", 0, timedelta(minutes=2), timedelta(seconds=40), "Fleet is at capacity"),
-            (
-                "high-priority",
-                50,
-                timedelta(seconds=40),
-                timedelta(seconds=40),
-                "Fleet is at capacity",
-            ),
-            # A job of an old run that is processed again and again must not
-            # get ahead of a job of a new run that waits for its turn.
-            ("old-not-waiting", 0, timedelta(minutes=30), timedelta(seconds=5), None),
-            ("new-not-waiting", 0, timedelta(seconds=20), timedelta(seconds=10), None),
+        for run_name, priority, run_age, last_processed_ago, waiting, woken in [
+            ("woken-newer", 0, timedelta(minutes=1), timedelta(minutes=10), True, True),
+            ("woken-older", 0, timedelta(minutes=2), timedelta(seconds=40), True, True),
+            ("high-priority", 50, timedelta(seconds=40), timedelta(seconds=40), True, True),
+            # Waiting jobs re-checked on their interval and other jobs take turns,
+            # so that jobs of old runs do not hold back jobs of new runs.
+            ("waiting", 0, timedelta(hours=1), timedelta(seconds=31), True, False),
+            ("old-not-waiting", 0, timedelta(minutes=30), timedelta(seconds=5), False, False),
+            ("new-not-waiting", 0, timedelta(seconds=20), timedelta(seconds=10), False, False),
         ]:
             run = await create_run(
                 session=session,
@@ -379,16 +374,19 @@ class TestJobSubmittedFetcher:
                 run=run,
                 submitted_at=now - run_age,
                 last_processed_at=now - last_processed_ago,
-                wait_reason=wait_reason,
+                wait_reason="Fleet is at capacity" if waiting else None,
             )
+            job.skip_min_processing_interval = woken
             job_ids[run_name] = job.id
+        await session.commit()
 
-        items = await fetcher.fetch(limit=5)
+        items = await fetcher.fetch(limit=6)
 
         assert [item.id for item in items] == [
             job_ids["high-priority"],
-            job_ids["older"],
-            job_ids["newer"],
+            job_ids["woken-older"],
+            job_ids["woken-newer"],
+            job_ids["waiting"],
             job_ids["new-not-waiting"],
             job_ids["old-not-waiting"],
         ]

@@ -296,10 +296,16 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                     )
                     .order_by(
                         RunModel.priority.desc(),
-                        # Jobs waiting for capacity take it in the queue order.
+                        # Jobs woken up by released capacity take it in the queue order.
                         # Other jobs take turns, so that no job is left behind.
                         case(
-                            (JobModel.wait_reason.is_not(None), RUN_QUEUED_AT),
+                            (
+                                and_(
+                                    JobModel.wait_reason.is_not(None),
+                                    JobModel.skip_min_processing_interval,
+                                ),
+                                RUN_QUEUED_AT,
+                            ),
                             else_=JobModel.last_processed_at,
                         ).asc(),
                         JobModel.last_processed_at.asc(),
