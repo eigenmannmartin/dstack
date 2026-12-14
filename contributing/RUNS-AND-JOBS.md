@@ -86,3 +86,17 @@ Services' jobs lifecycle has some modifications:
 
 - During STEP 3, once the primary job of a replica is `RUNNING` and ready to receive traffic, `JobRunningPipeline` registers that replica on the gateway. If the gateway is not accessible, the job fails with a gateway-related termination reason.
 - During STEP 5, `JobTerminatingPipeline` does not stop the replica until every running gateway replica has unregistered it, so that requests stop arriving first. Gateway replicas unregister replicas that are no longer `RUNNING` when they sync, and the pipeline asks them to sync right away. The wait is capped at a minute, since a gateway replica that cannot be reached never unregisters anything. Aborted jobs are not waited for. The in-server proxy stops routing requests to a replica as soon as it is no longer `RUNNING`, so it needs no wait.
+
+## Task queue
+
+The tasks of a project wait to start in the project's queue (`services/runs/queue.py`).
+
+- `RunModel.queue_position` orders the queue, lowest first. It is set only for tasks; other run types, and tasks submitted before the queue existed, have `None`. Positions are comparable only among the active runs of a project: every change renumbers the project's active queued runs from 0, and finished runs keep stale positions. Running tasks keep their positions, so a task that is retried goes back to its place.
+- Positions change only under the project's run names lock (`run_names_{project_name}`), never in pipelines, so pipelines need no lock to read them:
+  - `submit_run` places a task after the last active queued run with the same or higher `priority`.
+  - `apply_plan` places a run again when an in-place update changes its `priority`.
+  - `move_run_in_queue` (the `runs/move_in_queue` API, for project managers) places a run right before or after another one.
+- `JobSubmittedPipeline` fetches the jobs of queued tasks in the queue order, after the jobs of runs that are not queued; across projects, equal positions fall back to `priority`. The order is best effort: a job that cannot be assigned does not block the jobs after it.
+- If the master job (`job_num == 0`) of a queued task finds no capacity while assigning (no matching fleet, no instance to reuse, or the fleet is at its `nodes.max`), and its `retry` covers `no-capacity` with the retry `duration` not exceeded, the job stays `SUBMITTED` with `JobModel.wait_reason` set instead of failing with `FAILED_TO_START_DUE_TO_NO_CAPACITY`. The run and job status message is `waiting`. Other jobs of multi-node tasks, and failures to provision new cloud capacity, keep the regular retry: the run becomes `PENDING` and is resubmitted after the backoff, keeping its position.
+- A waiting job is fetched again only after `waiting_processing_interval` (30s), unless `skip_min_processing_interval` is set. When `JobTerminatingPipeline` releases an instance, it sets `skip_min_processing_interval` on the first waiting jobs of the project in the queue order (`wake_jobs_waiting_for_capacity`), in a separate transaction. This write does not respect the submitted jobs' locks: in the worst case, a job is processed one extra time.
+- The queue API (`runs/list_queue`) and the queue Prometheus metrics share `services.runs.list_queued_run_infos`. The queue lists `SUBMITTED` runs and `PENDING` runs that wait to be resubmitted after a failure (`resubmission_attempt > 0`), and positions count only those runs.

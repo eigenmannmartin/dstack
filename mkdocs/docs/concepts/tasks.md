@@ -345,6 +345,29 @@ priority: 50
 Note that if a high priority run cannot be scheduled,
 it does not block other runs with lower priority from scheduling.
 
+#### Queue
+
+The tasks of a project wait to start in the project's queue.
+A submitted task is placed after the waiting tasks with the same or higher `priority`,
+and `dstack` tries to start tasks in the queue order.
+A task that cannot start yet does not block the tasks after it from starting
+if there is capacity for them.
+
+Project managers can reorder the queue on the `Queue` page of the UI.
+Changing the `priority` of a waiting task with `dstack apply` places the task in the queue again.
+
+If the task's `retry` includes `no-capacity`, the task stays in the queue while there is no capacity for it
+instead of failing to start and being resubmitted.
+It is tried again when an instance of the project is released, and otherwise every 30 seconds,
+until the retry `duration` passes. The run shows the `waiting` status meanwhile.
+Without `retry` on `no-capacity`, the task fails if there is no capacity when its turn comes.
+
+??? info "Multi-node tasks"
+    Only the master job of a multi-node task waits in the queue. If there is capacity for the master job
+    but not for the other jobs, the run fails to start and is resubmitted according to its `retry` policy.
+
+The queue state is also exported as [Prometheus metrics](metrics.md#queue).
+
 ## Ports
 
 A task can configure ports. In this case, if the task is running an application on a port, `dstack apply` 
