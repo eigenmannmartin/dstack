@@ -141,6 +141,11 @@ from dstack._internal.server.services.runs.plan import (
     get_targeted_instance_offers,
     select_run_candidate_fleet_models_with_filters,
 )
+from dstack._internal.server.services.runs.queue import is_queued_run
+from dstack._internal.server.services.runs.retry import (
+    get_capacity_wait_deadline,
+    load_last_provisioned_at,
+)
 from dstack._internal.server.services.runs.spec import (
     check_run_spec_requires_instance_mounts,
 )
@@ -168,6 +173,7 @@ class JobSubmittedPipeline(Pipeline[JobSubmittedPipelineItem]):
         min_processing_interval: timedelta = timedelta(seconds=4),
         lock_timeout: timedelta = timedelta(seconds=40),
         heartbeat_trigger: timedelta = timedelta(seconds=20),
+        waiting_processing_interval: timedelta = timedelta(seconds=30),
         *,
         pipeline_hinter: PipelineHinterProtocol,
     ) -> None:
@@ -190,6 +196,7 @@ class JobSubmittedPipeline(Pipeline[JobSubmittedPipelineItem]):
             min_processing_interval=self._min_processing_interval,
             lock_timeout=self._lock_timeout,
             heartbeater=self._heartbeater,
+            waiting_processing_interval=waiting_processing_interval,
         )
         self.__workers = [
             JobSubmittedWorker(
@@ -226,6 +233,7 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
         lock_timeout: timedelta,
         heartbeater: Heartbeater[JobSubmittedPipelineItem],
         queue_check_delay: float = 1.0,
+        waiting_processing_interval: timedelta = timedelta(seconds=30),
     ) -> None:
         super().__init__(
             queue=queue,
@@ -235,6 +243,11 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
             heartbeater=heartbeater,
             queue_check_delay=queue_check_delay,
         )
+        self._waiting_processing_interval = waiting_processing_interval
+        """
+        How often a job that waits for capacity in the queue is processed again.
+        Released capacity wakes up the first waiting jobs earlier.
+        """
 
     @tracing.instrument_pipeline_task("JobSubmittedFetcher.fetch")
     async def fetch(self, limit: int) -> list[JobSubmittedPipelineItem]:
@@ -258,7 +271,11 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                         ),
                         or_(
                             JobModel.skip_min_processing_interval == True,
-                            JobModel.last_processed_at <= now - self._min_processing_interval,
+                            and_(
+                                JobModel.wait_reason.is_(None),
+                                JobModel.last_processed_at <= now - self._min_processing_interval,
+                            ),
+                            JobModel.last_processed_at <= now - self._waiting_processing_interval,
                             JobModel.last_processed_at == JobModel.submitted_at,
                         ),
                         or_(
@@ -272,7 +289,15 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                             JobModel.lock_owner == JobSubmittedPipeline.__name__,
                         ),
                     )
-                    .order_by(RunModel.priority.desc(), JobModel.last_processed_at.asc())
+                    .order_by(
+                        # Runs that are not queued come first: they do not wait for capacity.
+                        # Queued tasks follow in the queue order. Positions are per project,
+                        # so tasks of different projects at the same position go by priority.
+                        RunModel.queue_position.is_not(None),
+                        RunModel.queue_position.asc(),
+                        RunModel.priority.desc(),
+                        JobModel.last_processed_at.asc(),
+                    )
                     .limit(limit)
                     .with_for_update(skip_locked=True, key_share=True, of=JobModel)
                     .options(
@@ -344,10 +369,15 @@ class JobSubmittedWorker(Worker[JobSubmittedPipelineItem]):
 
         logger.debug("%s: assignment has started", fmt(context.job_model))
         assignment = await _process_assignment(context=context)
+        can_wait_for_capacity = await _can_wait_for_capacity(
+            context=context,
+            assignment=assignment,
+        )
         await _apply_assignment_result(
             item=item,
             context=context,
             assignment=assignment,
+            can_wait_for_capacity=can_wait_for_capacity,
         )
         _hint_pipelines_fetch(
             pipeline_hinter=self._pipeline_hinter,
@@ -615,10 +645,43 @@ async def _select_targeted_instance_assignment(
     )
 
 
+async def _can_wait_for_capacity(
+    context: _SubmittedJobContext,
+    assignment: _AssignmentResult,
+) -> bool:
+    """
+    Returns whether the job waits in the queue if there is no capacity for it,
+    instead of failing with no capacity to be retried by `RunPipeline`.
+
+    Only the master job of a queued task waits, and only while its `retry` covers `no-capacity`.
+    Other jobs of multi-node tasks still fail, so that a run does not hold the capacity
+    of some nodes while waiting for the rest.
+    """
+    if isinstance(assignment, (_ExistingInstanceAssignment, _DeferSubmittedJobResult)):
+        return False
+    if not is_queued_run(context.run_model) or context.job_model.job_num != 0:
+        return False
+    retry = context.job.job_spec.retry
+    if retry is None:
+        return False
+    last_provisioned_at = await load_last_provisioned_at(
+        run_id=context.job_model.run_id,
+        replica_num=context.job_model.replica_num,
+        job_num=context.job_model.job_num,
+    )
+    deadline = get_capacity_wait_deadline(
+        retry=retry,
+        run_model=context.run_model,
+        last_provisioned_at=last_provisioned_at,
+    )
+    return deadline is not None and get_current_datetime() <= deadline
+
+
 async def _apply_assignment_result(
     item: JobSubmittedPipelineItem,
     context: _SubmittedJobContext,
     assignment: _AssignmentResult,
+    can_wait_for_capacity: bool = False,
 ) -> None:
     async with get_session_ctx() as session:
         job_model = await _refetch_locked_job(session=session, item=item)
@@ -635,6 +698,14 @@ async def _apply_assignment_result(
             return
 
         if isinstance(assignment, _TerminateSubmittedJobResult):
+            if assignment.reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY:
+                await _handle_no_capacity(
+                    session=session,
+                    job_model=job_model,
+                    message=assignment.message,
+                    can_wait_for_capacity=can_wait_for_capacity,
+                )
+                return
             await _terminate_submitted_job(
                 session=session,
                 job_model=job_model,
@@ -648,6 +719,7 @@ async def _apply_assignment_result(
                 session=session,
                 job_model=job_model,
                 run=context.run,
+                can_wait_for_capacity=can_wait_for_capacity,
             )
             return
 
@@ -672,11 +744,11 @@ async def _apply_assignment_result(
                     return
                 fleet_spec = get_fleet_spec(fleet_model)
                 if not can_create_new_cloud_instance_in_fleet(fleet_model, fleet_spec):
-                    await _terminate_submitted_job(
+                    await _handle_no_capacity(
                         session=session,
                         job_model=job_model,
-                        reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
                         message="Fleet is at capacity",
+                        can_wait_for_capacity=can_wait_for_capacity,
                     )
                     return
                 instance_model = _create_placeholder_instance(
@@ -698,6 +770,7 @@ async def _apply_assignment_result(
                 )
                 job_model.fleet_id = assignment.fleet_id
                 job_model.instance_assigned = True
+                job_model.wait_reason = None
                 job_model.skip_min_processing_interval = True
                 await _mark_job_processed(session=session, job_model=job_model)
             return
@@ -1031,37 +1104,57 @@ async def _apply_no_fleet_selection(
     session: AsyncSession,
     job_model: JobModel,
     run: Run,
+    can_wait_for_capacity: bool,
 ) -> None:
     if run.run_spec.merged_profile.instances is not None:
         logger.debug("%s: failed to use specified instances", fmt(job_model))
-        await _terminate_submitted_job(
-            session=session,
-            job_model=job_model,
-            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-            message="Failed to use specified instances",
-        )
-        return
-
-    if run.run_spec.merged_profile.fleets is not None:
+        message = "Failed to use specified instances"
+    elif run.run_spec.merged_profile.fleets is not None:
         logger.debug("%s: failed to use specified fleets", fmt(job_model))
-        await _terminate_submitted_job(
-            session=session,
-            job_model=job_model,
-            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-            message="Failed to use specified fleets",
-        )
-        return
-
-    logger.debug("%s: no fleet found", fmt(job_model))
-    await _terminate_submitted_job(
-        session=session,
-        job_model=job_model,
-        reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-        message=(
+        message = "Failed to use specified fleets"
+    else:
+        logger.debug("%s: no fleet found", fmt(job_model))
+        message = (
             "No matching fleet found. Possible reasons: "
             "https://dstack.ai/docs/guides/troubleshooting/#no-fleets"
-        ),
+        )
+    await _handle_no_capacity(
+        session=session,
+        job_model=job_model,
+        message=message,
+        can_wait_for_capacity=can_wait_for_capacity,
     )
+
+
+async def _handle_no_capacity(
+    session: AsyncSession,
+    job_model: JobModel,
+    message: Optional[str],
+    can_wait_for_capacity: bool,
+) -> None:
+    """
+    Keeps the job waiting in the queue if it can wait for capacity.
+    Otherwise fails it with no capacity, so that `RunPipeline` retries or fails the run.
+    """
+    if not can_wait_for_capacity:
+        await _terminate_submitted_job(
+            session=session,
+            job_model=job_model,
+            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            message=message,
+        )
+        return
+    wait_reason = message or "No capacity"
+    logger.debug("%s: waiting for capacity: %s", fmt(job_model), wait_reason)
+    if job_model.wait_reason is None:
+        events.emit(
+            session,
+            f"Job is waiting for capacity in the queue. Reason: {wait_reason}",
+            actor=events.SystemActor(),
+            targets=[events.Target.from_model(job_model)],
+        )
+    job_model.wait_reason = wait_reason
+    await _mark_job_processed(session=session, job_model=job_model)
 
 
 async def _lock_targeted_instance_offers_for_assignment(
@@ -1253,6 +1346,7 @@ def _assign_instance_to_job(
 ) -> None:
     job_model.fleet_id = instance_model.fleet_id
     job_model.instance_assigned = True
+    job_model.wait_reason = None
     job_model.instance = instance_model
     job_model.used_instance_id = instance_model.id
     job_model.job_provisioning_data = instance_model.job_provisioning_data
@@ -2816,6 +2910,7 @@ async def _terminate_submitted_job(
     job_model.termination_reason = reason
     if message is not None:
         job_model.termination_reason_message = message
+    job_model.wait_reason = None
     switch_job_status(session, job_model, JobStatus.TERMINATING)
     await _mark_job_processed(session=session, job_model=job_model)
 

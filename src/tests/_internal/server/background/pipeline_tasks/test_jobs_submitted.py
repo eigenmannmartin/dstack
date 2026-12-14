@@ -1,7 +1,7 @@
 import asyncio
 import uuid
-from datetime import timedelta
-from typing import cast
+from datetime import datetime, timedelta
+from typing import Optional, cast
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import gpuhunt
@@ -23,6 +23,7 @@ from dstack._internal.core.models.configurations import (
     ServiceConfiguration,
     TaskConfiguration,
 )
+from dstack._internal.core.models.duration import Duration
 from dstack._internal.core.models.envs import Env
 from dstack._internal.core.models.events import EventTargetType
 from dstack._internal.core.models.fleets import FleetNodesSpec, InstanceGroupPlacement
@@ -35,6 +36,8 @@ from dstack._internal.core.models.profiles import (
     InstanceNameSelector,
     InstanceSelector,
     Profile,
+    ProfileRetry,
+    RetryEvent,
 )
 from dstack._internal.core.models.resources import CPUSpec, Memory, Range, ResourcesSpec
 from dstack._internal.core.models.runs import JobRuntimeData, JobStatus, JobTerminationReason
@@ -337,6 +340,98 @@ class TestJobSubmittedFetcher:
             newer_high_priority_job.id,
             low_priority_job.id,
         ]
+
+    async def test_fetch_orders_queued_tasks_by_queue_position_after_other_runs(
+        self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
+    ):
+        user = await create_user(session=session)
+        project = await create_project(session=session, owner=user)
+        other_project = await create_project(session=session, owner=user, name="other-project")
+        repo = await create_repo(session=session, project_id=project.id)
+        other_repo = await create_repo(session=session, project_id=other_project.id)
+        now = get_current_datetime()
+        job_ids = {}
+        for run_name, run_project, run_repo, priority, queue_position in [
+            ("second", project, repo, 100, 1),
+            ("first", project, repo, 0, 0),
+            ("other-first", other_project, other_repo, 50, 0),
+            ("not-queued", project, repo, 0, None),
+        ]:
+            run = await create_run(
+                session=session,
+                project=run_project,
+                repo=run_repo,
+                user=user,
+                run_name=run_name,
+                priority=priority,
+                queue_position=queue_position,
+            )
+            job = await create_job(
+                session=session,
+                run=run,
+                submitted_at=now - timedelta(minutes=1),
+                last_processed_at=now - timedelta(seconds=30),
+            )
+            job_ids[run_name] = job.id
+
+        items = await fetcher.fetch(limit=4)
+
+        assert [item.id for item in items] == [
+            job_ids["not-queued"],
+            job_ids["other-first"],
+            job_ids["first"],
+            job_ids["second"],
+        ]
+
+    async def test_fetch_processes_jobs_waiting_for_capacity_less_often(
+        self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run = await create_run(
+            session=session, project=project, repo=repo, user=user, queue_position=0
+        )
+        now = get_current_datetime()
+        submitted_at = now - timedelta(minutes=10)
+        recently_processed_waiting_job = await create_job(
+            session=session,
+            run=run,
+            submitted_at=submitted_at,
+            last_processed_at=now - timedelta(seconds=10),
+            wait_reason="Fleet is at capacity",
+        )
+        waiting_job = await create_job(
+            session=session,
+            run=run,
+            submitted_at=submitted_at,
+            last_processed_at=now - timedelta(seconds=31),
+            wait_reason="Fleet is at capacity",
+        )
+        woken_waiting_job = await create_job(
+            session=session,
+            run=run,
+            submitted_at=submitted_at,
+            last_processed_at=now - timedelta(seconds=10),
+            wait_reason="Fleet is at capacity",
+        )
+        woken_waiting_job.skip_min_processing_interval = True
+        not_waiting_job = await create_job(
+            session=session,
+            run=run,
+            submitted_at=submitted_at,
+            last_processed_at=now - timedelta(seconds=10),
+        )
+        await session.commit()
+
+        items = await fetcher.fetch(limit=10)
+
+        assert {item.id for item in items} == {
+            waiting_job.id,
+            woken_waiting_job.id,
+            not_waiting_job.id,
+        }
+        assert recently_processed_waiting_job.id not in {item.id for item in items}
 
     async def test_fetch_retries_expired_same_owner_lock_and_respects_limit(
         self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
@@ -3241,6 +3336,206 @@ class TestJobSubmittedWorker:
         assert job.termination_reason_message is not None
         assert "Secrets interpolation error" in job.termination_reason_message
         backend_mock.compute.return_value.run_job.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+class TestJobSubmittedWorkerWaitsForCapacity:
+    async def test_waits_when_no_matching_fleet(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        job = await _create_queued_task_job(session=session, project=project, repo=repo, user=user)
+
+        await _process_job(session=session, worker=worker, job_model=job)
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.SUBMITTED
+        assert job.termination_reason is None
+        assert job.wait_reason is not None
+        assert "No matching fleet found" in job.wait_reason
+        assert job.lock_token is None
+        assert job.lock_owner is None
+        # The event is emitted once, when the job starts waiting.
+        assert [e.message for e in await list_events(session)] == [
+            f"Job is waiting for capacity in the queue. Reason: {job.wait_reason}"
+        ]
+
+    @pytest.mark.parametrize("fleet_type", ["cloud", "ssh"])
+    async def test_waits_when_fleet_is_full(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker, fleet_type: str
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        if fleet_type == "cloud":
+            fleet_spec = get_fleet_spec()
+            fleet_spec.configuration.nodes = FleetNodesSpec(min=0, target=0, max=1)
+        else:
+            fleet_spec = get_fleet_spec(get_ssh_fleet_configuration(hosts=["10.0.0.1"]))
+        fleet = await create_fleet(session=session, project=project, spec=fleet_spec)
+        await create_instance(
+            session=session,
+            project=project,
+            fleet=fleet,
+            status=InstanceStatus.BUSY,
+        )
+        job = await _create_queued_task_job(session=session, project=project, repo=repo, user=user)
+
+        offer = get_instance_offer_with_availability(backend=BackendType.AWS)
+        backend_mock = Mock()
+        with patch(
+            "dstack._internal.server.services.backends.cache.lease_project_backends",
+            mock_lease([backend_mock]),
+        ):
+            backend_mock.TYPE = BackendType.AWS
+            backend_mock.compute.return_value.get_offers.return_value = [offer]
+
+            await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.SUBMITTED
+        assert job.wait_reason == "Fleet is at capacity"
+        assert not job.instance_assigned
+        res = await session.execute(
+            select(InstanceModel).where(
+                InstanceModel.fleet_id == fleet.id,
+                InstanceModel.deleted == False,
+            )
+        )
+        assert len(res.scalars().all()) == 1
+
+    async def test_waits_when_no_reusable_instances_with_reuse_creation_policy(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        await create_instance(
+            session=session,
+            project=project,
+            fleet=fleet,
+            status=InstanceStatus.BUSY,
+        )
+        job = await _create_queued_task_job(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            creation_policy=CreationPolicy.REUSE,
+        )
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.SUBMITTED
+        assert job.wait_reason == "Could not reuse any instance for this job"
+
+    @pytest.mark.parametrize(
+        ("queue_position", "retry_on_events", "run_age"),
+        [
+            pytest.param(None, [RetryEvent.NO_CAPACITY], timedelta(), id="not-queued"),
+            pytest.param(0, None, timedelta(), id="no-retry"),
+            pytest.param(0, [RetryEvent.INTERRUPTION], timedelta(), id="no-capacity-not-retried"),
+            pytest.param(0, [RetryEvent.NO_CAPACITY], timedelta(hours=2), id="retry-exceeded"),
+        ],
+    )
+    async def test_fails_when_cannot_wait(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        queue_position: Optional[int],
+        retry_on_events: Optional[list[RetryEvent]],
+        run_age: timedelta,
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        job = await _create_queued_task_job(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            queue_position=queue_position,
+            retry_on_events=retry_on_events,
+            run_submitted_at=get_current_datetime() - run_age,
+            wait_reason="Fleet is at capacity",
+        )
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.TERMINATING
+        assert job.termination_reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
+        assert job.termination_reason_message is not None
+        assert "No matching fleet found" in job.termination_reason_message
+        assert job.wait_reason is None
+
+    async def test_clears_wait_reason_when_assigned(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        instance = await create_instance(
+            session=session,
+            project=project,
+            fleet=fleet,
+            status=InstanceStatus.IDLE,
+        )
+        job = await _create_queued_task_job(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            creation_policy=CreationPolicy.REUSE,
+            wait_reason="Could not reuse any instance for this job",
+        )
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.SUBMITTED
+        assert job.instance_assigned
+        assert job.instance is not None and job.instance.id == instance.id
+        assert job.wait_reason is None
+
+
+async def _create_queued_task_job(
+    session: AsyncSession,
+    project,
+    repo,
+    user,
+    queue_position: Optional[int] = 0,
+    retry_on_events: Optional[list[RetryEvent]] = [RetryEvent.NO_CAPACITY],
+    run_submitted_at: Optional[datetime] = None,
+    creation_policy: Optional[CreationPolicy] = None,
+    wait_reason: Optional[str] = None,
+) -> JobModel:
+    retry = None
+    if retry_on_events is not None:
+        retry = ProfileRetry(on_events=retry_on_events, duration=Duration(3600))
+    run_spec = get_run_spec(
+        repo_id=repo.name,
+        configuration=TaskConfiguration(commands=["echo"]),
+        profile=Profile(name="default", retry=retry, creation_policy=creation_policy),
+    )
+    run = await create_run(
+        session=session,
+        project=project,
+        repo=repo,
+        user=user,
+        run_spec=run_spec,
+        submitted_at=run_submitted_at or get_current_datetime(),
+        queue_position=queue_position,
+    )
+    return await create_job(session=session, run=run, wait_reason=wait_reason)
 
 
 @pytest.mark.asyncio

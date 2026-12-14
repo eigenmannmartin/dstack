@@ -3,6 +3,7 @@ import math
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -19,6 +20,7 @@ from dstack._internal.core.errors import (
     ServerClientError,
 )
 from dstack._internal.core.models.common import ApplyAction, validate_json_extra_ignore
+from dstack._internal.core.models.configurations import RUN_PRIORITY_DEFAULT
 from dstack._internal.core.models.gateways import GatewayReplicaStatus
 from dstack._internal.core.models.profiles import (
     RetryEvent,
@@ -31,6 +33,8 @@ from dstack._internal.core.models.runs import (
     JobSubmission,
     JobTerminationReason,
     ProbeSpec,
+    QueuedRun,
+    QueuedRunRetry,
     Run,
     RunFleet,
     RunPlan,
@@ -73,6 +77,20 @@ from dstack._internal.server.services.pipelines import PipelineHinterProtocol
 from dstack._internal.server.services.plugins import apply_plugin_policies
 from dstack._internal.server.services.probes import is_probe_ready
 from dstack._internal.server.services.runs.plan import get_job_plans
+from dstack._internal.server.services.runs.queue import (
+    allocate_queue_position,
+    get_project_runs_lock_namespace,
+    is_queued_run,
+    is_queued_run_spec,
+    move_run_in_queue,
+    requeue_run_by_priority,
+)
+from dstack._internal.server.services.runs.retry import (
+    get_capacity_wait_deadline,
+    get_master_jobs_last_provisioned_at,
+    get_resubmission_delay,
+    get_waiting_since,
+)
 from dstack._internal.server.services.runs.service_router_worker_sync import (
     ensure_service_router_worker_sync_row,
 )
@@ -657,6 +675,7 @@ async def apply_plan(
             previous_gateway=previous_gateway,
         )
     new_deployment_num = current_resource.deployment_num + 1
+    previous_priority = current_resource_model.priority
     # FIXME: potentially long write transaction
     # Avoid getting run_model after update
     await session.execute(
@@ -678,6 +697,15 @@ async def apply_plan(
         actor=events.UserActor.from_user(user),
         targets=[events.Target.from_model(current_resource_model)],
     )
+    if (
+        is_queued_run(current_resource_model)
+        and run_spec.configuration.priority != previous_priority
+    ):
+        await requeue_run_by_priority(
+            session=session,
+            project=project,
+            run_id=current_resource.id,
+        )
     run = await get_run_by_name(
         session=session,
         project=project,
@@ -704,7 +732,7 @@ async def submit_run(
         project=project,
     )
 
-    lock_namespace = f"run_names_{project.name}"
+    lock_namespace = get_project_runs_lock_namespace(project.name)
     if is_db_sqlite():
         # Start new transaction to see committed changes after lock
         await session.commit()
@@ -739,6 +767,20 @@ async def submit_run(
             initial_status = RunStatus.PENDING
             initial_replicas = 0
 
+        queue_position = None
+        if is_queued_run_spec(run_spec):
+            if is_db_postgres():
+                # `delete_runs` commits, which releases the lock taken above.
+                # Take it again so that the queue does not change concurrently.
+                await session.execute(
+                    select(func.pg_advisory_xact_lock(string_to_lock_id(lock_namespace)))
+                )
+            queue_position = await allocate_queue_position(
+                session=session,
+                project_id=project.id,
+                priority=run_spec.configuration.priority or RUN_PRIORITY_DEFAULT,
+            )
+
         run_model = RunModel(
             id=uuid.uuid4(),
             project_id=project.id,
@@ -751,6 +793,7 @@ async def submit_run(
             run_spec=run_spec.model_dump_json(),
             last_processed_at=submitted_at,
             priority=run_spec.configuration.priority,
+            queue_position=queue_position,
             deployment_num=0,
             desired_replica_count=1,  # a relevant value will be set in RunPipeline
             next_triggered_at=_get_next_triggered_at(run_spec),
@@ -958,6 +1001,197 @@ async def delete_runs(
         await session.commit()
 
 
+async def list_queued_runs(
+    session: AsyncSession,
+    project: ProjectModel,
+) -> List[QueuedRun]:
+    """
+    Returns the task runs of the project that wait in the queue, in the queue order.
+    See `list_queued_run_infos()`.
+    """
+    queued_runs = []
+    for info in await list_queued_run_infos(session=session, project=project):
+        try:
+            run = run_model_to_run(
+                info.run_model,
+                return_in_api=True,
+                job_submissions_limit=1,
+                loaded_jobs=info.job_models,
+            )
+        except pydantic.ValidationError:
+            logger.debug("Can't load queued run %s", info.run_model.run_name)
+            continue
+        queued_runs.append(
+            QueuedRun(
+                position=info.position,
+                priority=info.run_model.priority,
+                run=run,
+                waiting_since=info.waiting_since,
+                wait_reason=info.wait_reason,
+                retry=info.retry,
+            )
+        )
+    return queued_runs
+
+
+@dataclass
+class QueuedRunInfo:
+    """A task run that waits in the queue of its project, with its jobs loaded."""
+
+    run_model: RunModel
+    job_models: List[JobModel]
+    """The latest submission of each job of the run."""
+    position: int
+    """The position of the run in the queue of its project, starting from 1."""
+    waiting_since: datetime
+    wait_reason: Optional[str]
+    retry: Optional[QueuedRunRetry]
+
+
+async def list_queued_run_infos(
+    session: AsyncSession,
+    project: Optional[ProjectModel] = None,
+) -> List[QueuedRunInfo]:
+    """
+    Returns the task runs that wait in the queue of `project`, or in the queues of all projects
+    if `project` is `None`: submitted runs that wait for capacity and pending runs that wait
+    to be resubmitted. The runs of each project are returned in the queue order.
+
+    Running tasks keep their queue positions but are not returned, so positions count
+    only the waiting runs.
+    """
+    filters = [
+        RunModel.deleted == False,
+        RunModel.queue_position.is_not(None),
+        or_(
+            RunModel.status == RunStatus.SUBMITTED,
+            and_(
+                RunModel.status == RunStatus.PENDING,
+                RunModel.resubmission_attempt > 0,
+            ),
+        ),
+    ]
+    if project is not None:
+        filters.append(RunModel.project_id == project.id)
+    res = await session.execute(
+        select(RunModel)
+        .where(*filters)
+        .options(joinedload(RunModel.project).load_only(ProjectModel.id, ProjectModel.name))
+        .options(joinedload(RunModel.user).load_only(UserModel.name))
+        .options(joinedload(RunModel.fleet).load_only(FleetModel.id, FleetModel.name))
+        .options(raiseload(RunModel.jobs))
+        .order_by(RunModel.queue_position, RunModel.submitted_at, RunModel.id)
+        .execution_options(populate_existing=True)
+    )
+    run_models = list(res.scalars().all())
+    jobs_by_run = await _list_job_models_by_run_id(
+        session=session,
+        run_models=run_models,
+        include_jobs=True,
+        job_submissions_limit=1,
+        return_in_api=True,
+    )
+    last_provisioned_at_by_run = await get_master_jobs_last_provisioned_at(
+        session=session,
+        run_ids=[r.id for r in run_models],
+    )
+    infos: List[QueuedRunInfo] = []
+    project_queue_lengths: defaultdict[uuid.UUID, int] = defaultdict(int)
+    for run_model in run_models:
+        job_models = jobs_by_run.get(run_model.id, [])
+        master_job_model = _get_latest_master_job_model(job_models)
+        last_provisioned_at = last_provisioned_at_by_run.get(run_model.id)
+        try:
+            retry = _get_queued_run_retry(
+                run_model=run_model,
+                master_job_model=master_job_model,
+                job_models=job_models,
+                last_provisioned_at=last_provisioned_at,
+            )
+        except pydantic.ValidationError:
+            logger.debug("Can't load queued run %s", run_model.run_name)
+            continue
+        wait_reason = None
+        if master_job_model is not None and master_job_model.status == JobStatus.SUBMITTED:
+            wait_reason = master_job_model.wait_reason
+        project_queue_lengths[run_model.project_id] += 1
+        infos.append(
+            QueuedRunInfo(
+                run_model=run_model,
+                job_models=job_models,
+                position=project_queue_lengths[run_model.project_id],
+                waiting_since=get_waiting_since(
+                    run_model=run_model,
+                    last_provisioned_at=last_provisioned_at,
+                ),
+                wait_reason=wait_reason,
+                retry=retry,
+            )
+        )
+    return infos
+
+
+async def move_queued_run(
+    session: AsyncSession,
+    user: UserModel,
+    project: ProjectModel,
+    run_name: str,
+    before_run_name: Optional[str],
+    after_run_name: Optional[str],
+) -> List[QueuedRun]:
+    """
+    Places the run right before `before_run_name` or right after `after_run_name`
+    in the queue of the project and returns the queue.
+    """
+    await move_run_in_queue(
+        session=session,
+        user=user,
+        project=project,
+        run_name=run_name,
+        before_run_name=before_run_name,
+        after_run_name=after_run_name,
+    )
+    return await list_queued_runs(session=session, project=project)
+
+
+def _get_latest_master_job_model(job_models: List[JobModel]) -> Optional[JobModel]:
+    master_job_models = [j for j in job_models if j.replica_num == 0 and j.job_num == 0]
+    if len(master_job_models) == 0:
+        return None
+    return max(master_job_models, key=lambda j: j.submission_num)
+
+
+def _get_queued_run_retry(
+    run_model: RunModel,
+    master_job_model: Optional[JobModel],
+    job_models: List[JobModel],
+    last_provisioned_at: Optional[datetime],
+) -> Optional[QueuedRunRetry]:
+    if master_job_model is None:
+        return None
+    retry = get_job_spec(master_job_model).retry
+    if retry is None:
+        return None
+    next_resubmission_at = None
+    if run_model.status == RunStatus.PENDING:
+        # The run waits to be resubmitted after its job failed
+        last_processed_at = max(j.last_processed_at for j in job_models)
+        next_resubmission_at = last_processed_at + get_resubmission_delay(
+            run_model.resubmission_attempt
+        )
+    return QueuedRunRetry(
+        on_events=retry.on_events,
+        duration=retry.duration,
+        resubmission_attempt=run_model.resubmission_attempt,
+        next_resubmission_at=next_resubmission_at,
+        deadline=get_capacity_wait_deadline(
+            retry=retry,
+            run_model=run_model,
+            last_provisioned_at=last_provisioned_at,
+        ),
+    )
+
+
 def run_model_to_run(
     run_model: RunModel,
     include_jobs: bool = True,
@@ -1093,6 +1327,13 @@ def _get_run_status_message(run_model: RunModel, job_models: List[JobModel]) -> 
     if all(job_models[-1].status == JobStatus.PULLING for job_models in job_models_grouped_by_job):
         # Show `pulling`` if last job submission of all jobs is pulling
         return "pulling"
+
+    if run_model.status == RunStatus.SUBMITTED and any(
+        job_models[-1].status == JobStatus.SUBMITTED and job_models[-1].wait_reason is not None
+        for job_models in job_models_grouped_by_job
+    ):
+        # Show `waiting` if a job of a queued task waits for capacity
+        return "waiting"
 
     if run_model.status in [RunStatus.SUBMITTED, RunStatus.PENDING]:
         # Show `retrying` if any job caused the run to retry

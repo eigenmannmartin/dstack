@@ -1,6 +1,6 @@
 import copy
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple, Union
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
@@ -22,6 +22,7 @@ from dstack._internal.core.models.configurations import (
     TaskConfiguration,
     parse_run_configuration,
 )
+from dstack._internal.core.models.duration import Duration
 from dstack._internal.core.models.fleets import FleetNodesSpec, InstanceGroupPlacement
 from dstack._internal.core.models.gateways import GatewayStatus
 from dstack._internal.core.models.instances import (
@@ -32,12 +33,19 @@ from dstack._internal.core.models.instances import (
     InstanceType,
     Resources,
 )
-from dstack._internal.core.models.profiles import FleetReferenceOrShorthand, Profile, Schedule
+from dstack._internal.core.models.profiles import (
+    FleetReferenceOrShorthand,
+    Profile,
+    ProfileRetry,
+    RetryEvent,
+    Schedule,
+)
 from dstack._internal.core.models.resources import GPUSpec, Range, ResourcesSpec
 from dstack._internal.core.models.runs import (
     ApplyRunPlanInput,
     JobSpec,
     JobStatus,
+    JobTerminationReason,
     Requirements,
     Run,
     RunSpec,
@@ -5293,3 +5301,212 @@ class TestSubmitService:
                 }
             ]
         }
+
+
+def _get_queued_task_run_spec(repo_id: str, run_name: str) -> RunSpec:
+    return get_run_spec(
+        repo_id=repo_id,
+        run_name=run_name,
+        configuration=TaskConfiguration(commands=["echo"]),
+        profile=Profile(
+            name="default",
+            retry=ProfileRetry(on_events=[RetryEvent.NO_CAPACITY], duration=Duration(3600)),
+        ),
+    )
+
+
+class TestListQueuedRuns:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    async def test_returns_403_if_not_project_member(
+        self, test_db, session: AsyncSession, client: AsyncClient
+    ):
+        owner = await create_user(session=session, name="owner")
+        user = await create_user(session=session, name="user", global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=owner)
+        response = await client.post(
+            f"/api/project/{project.name}/runs/list_queue",
+            headers=get_auth_headers(user.token),
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    async def test_lists_waiting_runs_in_queue_order(
+        self, test_db, session: AsyncSession, client: AsyncClient
+    ):
+        user = await create_user(session=session, global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=user)
+        await add_project_member(
+            session=session, project=project, user=user, project_role=ProjectRole.USER
+        )
+        repo = await create_repo(session=session, project_id=project.id)
+        submitted_at = datetime(2023, 1, 2, 3, 4, tzinfo=timezone.utc)
+
+        async def create_queued_run(
+            run_name: str,
+            status: RunStatus,
+            queue_position: Optional[int],
+            resubmission_attempt: int = 0,
+            run_spec: Optional[RunSpec] = None,
+        ) -> RunModel:
+            return await create_run(
+                session=session,
+                project=project,
+                repo=repo,
+                user=user,
+                run_name=run_name,
+                status=status,
+                run_spec=run_spec or _get_queued_task_run_spec(repo.name, run_name),
+                submitted_at=submitted_at,
+                priority=10,
+                queue_position=queue_position,
+                resubmission_attempt=resubmission_attempt,
+            )
+
+        waiting_run = await create_queued_run("waiting", RunStatus.SUBMITTED, queue_position=1)
+        await create_job(session=session, run=waiting_run, wait_reason="Fleet is at capacity")
+        pending_run = await create_queued_run(
+            "pending", RunStatus.PENDING, queue_position=0, resubmission_attempt=2
+        )
+        pending_job_processed_at = datetime(2023, 1, 2, 3, 10, tzinfo=timezone.utc)
+        await create_job(
+            session=session,
+            run=pending_run,
+            status=JobStatus.TERMINATED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            last_processed_at=pending_job_processed_at,
+        )
+        running_run = await create_queued_run("running", RunStatus.RUNNING, queue_position=2)
+        await create_job(session=session, run=running_run, status=JobStatus.RUNNING)
+        await create_queued_run("done", RunStatus.DONE, queue_position=3)
+        await create_queued_run("scheduled", RunStatus.PENDING, queue_position=4)
+        await create_queued_run(
+            "dev",
+            RunStatus.SUBMITTED,
+            queue_position=None,
+            run_spec=get_run_spec(repo_id=repo.name, run_name="dev"),
+        )
+
+        response = await client.post(
+            f"/api/project/{project.name}/runs/list_queue",
+            headers=get_auth_headers(user.token),
+        )
+
+        assert response.status_code == 200, response.json()
+        queued_runs = response.json()
+        assert [
+            (r["position"], r["run"]["run_spec"]["run_name"], r["priority"]) for r in queued_runs
+        ] == [(1, "pending", 10), (2, "waiting", 10)]
+        pending, waiting = queued_runs
+        assert datetime.fromisoformat(pending["waiting_since"]) == submitted_at
+        assert pending["wait_reason"] is None
+        assert pending["retry"]["on_events"] == ["no-capacity"]
+        assert pending["retry"]["duration"] == 3600
+        assert pending["retry"]["resubmission_attempt"] == 2
+        assert datetime.fromisoformat(pending["retry"]["next_resubmission_at"]) == (
+            pending_job_processed_at + timedelta(seconds=30)
+        )
+        assert datetime.fromisoformat(pending["retry"]["deadline"]) == (
+            submitted_at + timedelta(hours=1)
+        )
+        assert datetime.fromisoformat(waiting["waiting_since"]) == submitted_at
+        assert waiting["wait_reason"] == "Fleet is at capacity"
+        assert waiting["run"]["status_message"] == "waiting"
+        assert waiting["retry"]["next_resubmission_at"] is None
+        assert datetime.fromisoformat(waiting["retry"]["deadline"]) == (
+            submitted_at + timedelta(hours=1)
+        )
+
+
+class TestMoveRunInQueue:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    async def test_returns_403_if_not_project_manager(
+        self, test_db, session: AsyncSession, client: AsyncClient
+    ):
+        owner = await create_user(session=session, name="owner")
+        user = await create_user(session=session, name="user", global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=owner)
+        await add_project_member(
+            session=session, project=project, user=user, project_role=ProjectRole.USER
+        )
+        response = await client.post(
+            f"/api/project/{project.name}/runs/move_in_queue",
+            headers=get_auth_headers(user.token),
+            json={"run_name": "second", "before_run_name": "first"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    async def test_moves_run_and_returns_queue(
+        self, test_db, session: AsyncSession, client: AsyncClient
+    ):
+        owner = await create_user(session=session, name="owner")
+        user = await create_user(session=session, name="manager", global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=owner)
+        await add_project_member(
+            session=session, project=project, user=user, project_role=ProjectRole.MANAGER
+        )
+        repo = await create_repo(session=session, project_id=project.id)
+        for queue_position, run_name in enumerate(["first", "second", "third"]):
+            run = await create_run(
+                session=session,
+                project=project,
+                repo=repo,
+                user=owner,
+                run_name=run_name,
+                run_spec=_get_queued_task_run_spec(repo.name, run_name),
+                queue_position=queue_position,
+            )
+            await create_job(session=session, run=run)
+
+        response = await client.post(
+            f"/api/project/{project.name}/runs/move_in_queue",
+            headers=get_auth_headers(user.token),
+            json={"run_name": "third", "before_run_name": "first"},
+        )
+
+        assert response.status_code == 200, response.json()
+        assert [(r["position"], r["run"]["run_spec"]["run_name"]) for r in response.json()] == [
+            (1, "third"),
+            (2, "first"),
+            (3, "second"),
+        ]
+        events = await list_events(session)
+        assert [e.message for e in events] == ["Run moved in the queue before first"]
+        assert events[0].actor_user_id == user.id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param({"run_name": "first"}, id="no-anchor"),
+            pytest.param({"run_name": "missing", "after_run_name": "first"}, id="missing-run"),
+        ],
+    )
+    async def test_returns_400_if_move_is_invalid(
+        self, test_db, session: AsyncSession, client: AsyncClient, body: dict
+    ):
+        user = await create_user(session=session)
+        project = await create_project(session=session, owner=user)
+        repo = await create_repo(session=session, project_id=project.id)
+        await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_name="first",
+            run_spec=_get_queued_task_run_spec(repo.name, "first"),
+            queue_position=0,
+        )
+
+        response = await client.post(
+            f"/api/project/{project.name}/runs/move_in_queue",
+            headers=get_auth_headers(user.token),
+            json=body,
+        )
+
+        assert response.status_code == 400, response.json()

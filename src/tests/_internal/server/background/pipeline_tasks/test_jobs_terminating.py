@@ -1056,6 +1056,75 @@ class TestJobTerminatingWorker:
         assert instance.lock_expires_at is None
         assert instance.lock_owner is None
 
+    async def test_wakes_jobs_waiting_for_capacity_when_releasing_instance(
+        self, test_db, session: AsyncSession, worker: JobTerminatingWorker
+    ):
+        user = await create_user(session=session)
+        project = await create_project(session=session, owner=user)
+        other_project = await create_project(session=session, owner=user, name="other-project")
+        instance = await create_instance(
+            session=session,
+            project=project,
+            status=InstanceStatus.BUSY,
+        )
+        repo = await create_repo(session=session, project_id=project.id)
+        other_repo = await create_repo(session=session, project_id=other_project.id)
+        run = await create_run(session=session, project=project, repo=repo, user=user)
+        job = await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.TERMINATING,
+            termination_reason=JobTerminationReason.TERMINATED_BY_USER,
+            job_provisioning_data=get_job_provisioning_data(dockerized=True),
+            instance=instance,
+        )
+        job.graceful_termination_attempts = 1
+        job.remove_at = get_current_datetime() - timedelta(minutes=1)
+        waiting_jobs = {}
+        for run_name, run_project, run_repo, wait_reason in [
+            ("waiting", project, repo, "Fleet is at capacity"),
+            ("not-waiting", project, repo, None),
+            ("other-project-waiting", other_project, other_repo, "Fleet is at capacity"),
+        ]:
+            queued_run = await create_run(
+                session=session,
+                project=run_project,
+                repo=run_repo,
+                user=user,
+                run_name=run_name,
+                queue_position=0,
+            )
+            waiting_jobs[run_name] = await create_job(
+                session=session, run=queued_run, wait_reason=wait_reason
+            )
+        _lock_job(job)
+        await session.commit()
+
+        with (
+            patch(
+                "dstack._internal.server.background.pipeline_tasks.jobs_terminating.stop_runner",
+                new=AsyncMock(),
+            ),
+            patch(
+                "dstack._internal.server.background.pipeline_tasks.jobs_terminating._stop_container",
+                new=AsyncMock(return_value=True),
+            ),
+        ):
+            await worker.process(_job_to_pipeline_item(job))
+
+        await session.refresh(instance)
+        assert instance.status == InstanceStatus.IDLE
+        skip_flags = {}
+        for run_name, waiting_job in waiting_jobs.items():
+            await session.refresh(waiting_job)
+            skip_flags[run_name] = waiting_job.skip_min_processing_interval
+        assert skip_flags == {
+            "waiting": True,
+            "not-waiting": False,
+            "other-project-waiting": False,
+        }
+        cast(Mock, worker._pipeline_hinter.hint_fetch).assert_any_call(JobModel.__name__)
+
     async def test_terminates_job(
         self, test_db, session: AsyncSession, worker: JobTerminatingWorker
     ):

@@ -449,6 +449,13 @@ class RunModel(PipelineModelMixin, BaseModel):
     run_spec: Mapped[str] = mapped_column(Text)
     service_spec: Mapped[Optional[str]] = mapped_column(Text)
     priority: Mapped[int] = mapped_column(Integer, default=0)
+    queue_position: Mapped[Optional[int]] = mapped_column(Integer)
+    """`queue_position` orders the task runs of a project in the queue, lowest first.
+    It is set only for tasks: on submission from `priority`, then by moving the run in the queue.
+    Positions are comparable only among the active runs of a project; finished runs keep stale
+    positions. `None` for other run types and for tasks submitted before the queue was introduced.
+    See `services/runs/queue.py`.
+    """
     deployment_num: Mapped[int] = mapped_column(Integer)
     desired_replica_count: Mapped[int] = mapped_column(Integer)
     desired_replica_counts: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -553,6 +560,12 @@ class JobModel(PipelineModelMixin, BaseModel):
         EnumAsString(JobTerminationReason, 100)
     )
     termination_reason_message: Mapped[Optional[str]] = mapped_column(Text)
+    wait_reason: Mapped[Optional[str]] = mapped_column(Text)
+    """`wait_reason` is set while a submitted job of a queued task waits for capacity instead of
+    failing with no capacity. It says why the job could not be placed on the last attempt.
+    Cleared when the job is assigned or fails to start. A job that is stopped while waiting
+    keeps it. `None` for jobs that never waited.
+    """
     disconnected_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime)
     """`disconnected_at` stores the first time connectivity issues were seen with the instance.
     It resets every time connectivity is restored.

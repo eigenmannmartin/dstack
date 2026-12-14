@@ -84,3 +84,19 @@ class StopRunsRequest(CoreModel):
 
 class DeleteRunsRequest(CoreModel):
     runs_names: List[str]
+
+
+class MoveRunInQueueRequest(CoreModel):
+    run_name: str
+    before_run_name: Annotated[
+        Optional[str],
+        Field(
+            description="The run to place the run right before. Exclusive with `after_run_name`"
+        ),
+    ] = None
+    after_run_name: Annotated[
+        Optional[str],
+        Field(
+            description="The run to place the run right after. Exclusive with `before_run_name`"
+        ),
+    ] = None

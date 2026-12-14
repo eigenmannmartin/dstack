@@ -410,6 +410,7 @@ async def create_run(
     resubmission_attempt: int = 0,
     next_triggered_at: Optional[datetime] = None,
     last_processed_at: Optional[datetime] = None,
+    queue_position: Optional[int] = None,
 ) -> RunModel:
     if run_name is None:
         run_name = "test-run"
@@ -437,6 +438,7 @@ async def create_run(
         last_processed_at=last_processed_at,
         jobs=[],
         priority=priority,
+        queue_position=queue_position,
         deployment_num=deployment_num,
         desired_replica_count=1,
         resubmission_attempt=resubmission_attempt,
@@ -511,6 +513,7 @@ async def create_job(
     ready: bool = False,
     waiting_master_job: Optional[bool] = None,
     replica_group_name: Optional[str] = None,
+    wait_reason: Optional[str] = None,
 ) -> JobModel:
     assert not (registered and not ready), "registered=True with ready=False is invalid"
     if deployment_num is None:
@@ -557,6 +560,7 @@ async def create_job(
         registered=registered,
         ready=ready,
         waiting_master_job=waiting_master_job,
+        wait_reason=wait_reason,
     )
     session.add(job)
     await session.commit()
