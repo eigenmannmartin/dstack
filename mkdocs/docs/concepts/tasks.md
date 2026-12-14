@@ -361,8 +361,14 @@ resubmitted according to its `retry` policy, and the run shows the `retrying` st
 Without `retry` on `no-capacity`, the task fails if there is no capacity when its turn comes.
 
 ??? info "Multi-node tasks"
-    Only the master job of a multi-node task waits in the queue. If there is capacity for the master job
-    but not for the other jobs, the run fails to start and is resubmitted according to its `retry` policy.
+    A multi-node task takes idle instances for all of its nodes at once. If there are not enough idle
+    instances and the fleet cannot add the missing ones, the task waits in the queue without holding any.
+    If the fleet can add them, the nodes take instances one by one and the missing ones are provisioned.
+    If that fails, the run fails to start and is resubmitted according to its `retry` policy.
+
+    Tasks with network volumes or `instances` take instances one by one, and only the first node waits
+    in the queue. With node `groups`, each group takes its instances at once, after the previous group
+    is provisioned. Only the first group waits in the queue: a later group that does not fit fails to start.
 
 The number of waiting tasks and how long they wait are also exported as [Prometheus metrics](metrics.md#queue).
 

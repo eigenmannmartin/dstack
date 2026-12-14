@@ -1,12 +1,12 @@
 import asyncio
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional, cast
+from typing import Optional, Sequence, cast
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import gpuhunt
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -67,6 +67,7 @@ from dstack._internal.server.models import (
     JobModel,
     PlacementGroupModel,
     ProviderRefModel,
+    RunModel,
     VolumeAttachmentModel,
 )
 from dstack._internal.server.services.docker import ImageConfig
@@ -85,6 +86,7 @@ from dstack._internal.server.testing.common import (
     create_user,
     create_volume,
     get_compute_group_provisioning_data,
+    get_fleet_configuration,
     get_fleet_spec,
     get_instance_offer_with_availability,
     get_job_provisioning_data,
@@ -605,7 +607,8 @@ class TestJobSubmittedWorker:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet_spec = get_fleet_spec()
-        fleet_spec.configuration.nodes = FleetNodesSpec(min=0, target=0, max=1)
+        # Room for both nodes when the master is assigned, but not after the competing instance.
+        fleet_spec.configuration.nodes = FleetNodesSpec(min=0, target=0, max=2)
         fleet = await create_fleet(session=session, project=project, spec=fleet_spec)
         run_spec = get_run_spec(
             run_name="run",
@@ -3633,6 +3636,257 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         assert job.wait_reason is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+class TestJobSubmittedWorkerAssignsNodeGroup:
+    async def test_assigns_idle_instances_to_all_jobs_at_once(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=3)
+        instances = await _create_idle_instances(session=session, fleet=fleet, count=3)
+        master_job, *other_jobs = await _create_node_group_jobs(
+            session=session, project=project, repo=repo, user=user, nodes=3
+        )
+
+        await _process_job(session=session, worker=worker, job_model=master_job)
+
+        job_models = [await _get_job(session, j.id) for j in [master_job, *other_jobs]]
+        assert all(j.instance_assigned for j in job_models)
+        assert {j.instance_id for j in job_models} == {i.id for i in instances}
+        for instance in instances:
+            await session.refresh(instance)
+            assert instance.status == InstanceStatus.BUSY
+        # The other jobs still wait for the master job to be provisioned.
+        assert all(j.waiting_master_job for j in job_models[1:])
+
+        # `RunPipeline` sets the run's fleet once the master job has an instance.
+        run_model = await session.get_one(RunModel, master_job.run_id)
+        run_model.fleet_id = fleet.id
+        await session.commit()
+        await _process_job(session=session, worker=worker, job_model=master_job)
+        assigned_instance_id = job_models[1].instance_id
+        await _process_job(session=session, worker=worker, job_model=other_jobs[0])
+
+        worker_job = await _get_job(session, other_jobs[0].id)
+        assert worker_job.status == JobStatus.PROVISIONING
+        assert worker_job.instance_id == assigned_instance_id
+
+    async def test_waits_without_instances_when_fleet_cannot_fit_all_jobs(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
+        instances = await _create_idle_instances(
+            session=session, fleet=fleet, count=2, unreachable_nums=[1]
+        )
+        master_job, worker_job = await _create_node_group_jobs(
+            session=session, project=project, repo=repo, user=user, nodes=2
+        )
+
+        await _process_job(session=session, worker=worker, job_model=master_job)
+
+        master_job = await _get_job(session, master_job.id)
+        worker_job = await _get_job(session, worker_job.id)
+        assert master_job.status == JobStatus.SUBMITTED
+        assert (
+            master_job.wait_reason == "Not enough idle instances in fleet test-fleet for 2 nodes"
+        )
+        assert not master_job.instance_assigned
+        assert not worker_job.instance_assigned
+        for instance in instances:
+            await session.refresh(instance)
+            assert instance.status == InstanceStatus.IDLE
+
+    @pytest.mark.parametrize(
+        ("creation_policy", "assigns_master_job"),
+        [
+            pytest.param(CreationPolicy.REUSE_OR_CREATE, True, id="reuse-or-create"),
+            pytest.param(CreationPolicy.REUSE, False, id="reuse"),
+        ],
+    )
+    async def test_assigns_only_master_job_when_fleet_can_add_instances(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        creation_policy: CreationPolicy,
+        assigns_master_job: bool,
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(
+            session=session,
+            project=project,
+            spec=get_fleet_spec(
+                get_fleet_configuration(
+                    nodes=FleetNodesSpec(min=0, target=0, max=4),
+                    placement=InstanceGroupPlacement.CLUSTER,
+                )
+            ),
+        )
+        [instance] = await _create_idle_instances(
+            session=session, fleet=fleet, count=1, backend=BackendType.AWS, region="us-east-1"
+        )
+        master_job, worker_job = await _create_node_group_jobs(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            nodes=2,
+            creation_policy=creation_policy,
+        )
+
+        await _process_job(session=session, worker=worker, job_model=master_job)
+
+        master_job = await _get_job(session, master_job.id)
+        worker_job = await _get_job(session, worker_job.id)
+        assert not worker_job.instance_assigned
+        if assigns_master_job:
+            # The other job gets a new instance on its own, as without a node group.
+            assert master_job.instance_id == instance.id
+        else:
+            assert not master_job.instance_assigned
+            assert (
+                master_job.wait_reason
+                == "Not enough idle instances in fleet test-fleet for 2 nodes"
+            )
+
+    @pytest.mark.parametrize(
+        ("nodes_max", "waits"),
+        [
+            pytest.param(3, True, id="fleet-cannot-add-all-nodes"),
+            pytest.param(4, False, id="fleet-can-add-all-nodes"),
+        ],
+    )
+    async def test_provisions_instances_only_if_fleet_can_add_all_nodes(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        nodes_max: int,
+        waits: bool,
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet_spec = get_fleet_spec(
+            get_fleet_configuration(
+                nodes=FleetNodesSpec(min=0, target=0, max=nodes_max),
+                placement=InstanceGroupPlacement.CLUSTER,
+            )
+        )
+        # Fleets of shared instances are not checked against `nodes.max` before assignment.
+        fleet_spec.configuration.blocks = 2
+        fleet = await create_fleet(session=session, project=project, spec=fleet_spec)
+        for _ in range(2):
+            # Partly busy, so not offered to multi-node jobs.
+            await create_instance(
+                session=session,
+                project=project,
+                fleet=fleet,
+                status=InstanceStatus.BUSY,
+                backend=BackendType.AWS,
+                region="us-east-1",
+                total_blocks=2,
+                busy_blocks=1,
+            )
+        master_job, worker_job = await _create_node_group_jobs(
+            session=session, project=project, repo=repo, user=user, nodes=2
+        )
+
+        offer = get_instance_offer_with_availability(backend=BackendType.AWS, region="us-east-1")
+        backend_mock = Mock()
+        with patch(
+            "dstack._internal.server.services.backends.cache.lease_project_backends",
+            mock_lease([backend_mock]),
+        ):
+            backend_mock.TYPE = BackendType.AWS
+            backend_mock.compute.return_value.get_offers.return_value = [offer]
+            await _process_job(session=session, worker=worker, job_model=master_job)
+
+        master_job = await _get_job(session, master_job.id)
+        res = await session.execute(
+            select(func.count())
+            .select_from(InstanceModel)
+            .where(InstanceModel.fleet_id == fleet.id)
+        )
+        if waits:
+            assert not master_job.instance_assigned
+            assert (
+                master_job.wait_reason
+                == "Not enough idle instances in fleet test-fleet for 2 nodes"
+            )
+            assert res.scalar_one() == 2
+        else:
+            # The master job takes a placeholder of a new instance, and the other job
+            # gets a new instance on its own, as without a node group.
+            assert master_job.instance_assigned
+            assert master_job.wait_reason is None
+            assert res.scalar_one() == 3
+
+    async def test_retries_when_other_job_no_longer_waits_for_instance(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
+        instances = await _create_idle_instances(session=session, fleet=fleet, count=2)
+        master_job, worker_job = await _create_node_group_jobs(
+            session=session, project=project, repo=repo, user=user, nodes=2
+        )
+        worker_job.status = JobStatus.TERMINATING
+        await session.commit()
+
+        await _process_job(session=session, worker=worker, job_model=master_job)
+
+        master_job = await _get_job(session, master_job.id)
+        assert not master_job.instance_assigned
+        assert master_job.wait_reason is None
+        assert master_job.lock_token is None
+        assert master_job.lock_owner is None
+        for instance in instances:
+            await session.refresh(instance)
+            assert instance.status == InstanceStatus.IDLE
+
+    async def test_retries_when_idle_instance_is_locked(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
+        instances = await _create_idle_instances(session=session, fleet=fleet, count=2)
+        instances[1].lock_expires_at = get_current_datetime() + timedelta(minutes=1)
+        instances[1].lock_token = uuid.uuid4()
+        instances[1].lock_owner = "OtherPipeline"
+        master_job, worker_job = await _create_node_group_jobs(
+            session=session, project=project, repo=repo, user=user, nodes=2
+        )
+        # The job waited until the instances became idle.
+        master_job.wait_reason = "Not enough idle instances in fleet test-fleet for 2 nodes"
+
+        await _process_job(session=session, worker=worker, job_model=master_job)
+
+        # The instance is busy for a moment, so the job does not wait for capacity.
+        master_job = await _get_job(session, master_job.id)
+        worker_job = await _get_job(session, worker_job.id)
+        assert not master_job.instance_assigned
+        assert not worker_job.instance_assigned
+        assert master_job.wait_reason is None
+        assert master_job.lock_token is None
+        # Unlocked fully, so that `RunPipeline` can lock the run's jobs before the next attempt.
+        assert master_job.lock_owner is None
+        await session.refresh(instances[0])
+        assert instances[0].status == InstanceStatus.IDLE
+
+
 async def _create_queued_task_job(
     session: AsyncSession,
     project,
@@ -3665,6 +3919,90 @@ async def _create_queued_task_job(
         submitted_at=run_submitted_at or get_current_datetime(),
     )
     return await create_job(session=session, run=run, wait_reason=wait_reason)
+
+
+async def _create_ssh_fleet(session: AsyncSession, project, hosts: int) -> FleetModel:
+    return await create_fleet(
+        session=session,
+        project=project,
+        spec=get_fleet_spec(
+            get_ssh_fleet_configuration(
+                hosts=[f"10.0.0.{i + 1}" for i in range(hosts)],
+                placement=InstanceGroupPlacement.CLUSTER,
+            )
+        ),
+    )
+
+
+async def _create_idle_instances(
+    session: AsyncSession,
+    fleet: FleetModel,
+    count: int,
+    backend: BackendType = BackendType.REMOTE,
+    region: str = "remote",
+    unreachable_nums: Sequence[int] = (),
+) -> list[InstanceModel]:
+    instances = []
+    for instance_num in range(count):
+        instance = await create_instance(
+            session=session,
+            project=fleet.project,
+            fleet=fleet,
+            status=InstanceStatus.IDLE,
+            unreachable=instance_num in unreachable_nums,
+            name=f"instance-{instance_num}",
+            instance_num=instance_num,
+            backend=backend,
+            region=region,
+            offer=get_instance_offer_with_availability(
+                backend=backend, region=region, cpu_count=2, memory_gib=4
+            ),
+            job_provisioning_data=get_job_provisioning_data(
+                backend=backend, region=region, cpu_count=2, memory_gib=4
+            ),
+        )
+        instances.append(instance)
+    return instances
+
+
+async def _create_node_group_jobs(
+    session: AsyncSession,
+    project,
+    repo,
+    user,
+    nodes: int,
+    creation_policy: Optional[CreationPolicy] = None,
+) -> list[JobModel]:
+    run_spec = get_run_spec(
+        repo_id=repo.name,
+        configuration=TaskConfiguration(
+            image="debian",
+            nodes=nodes,
+            commands=["echo"],
+            resources=ResourcesSpec(
+                cpu=CPUSpec.parse("1.."),
+                memory=Range[Memory](min=Memory.parse("1GB"), max=None),
+                gpu=None,
+            ),
+        ),
+        profile=Profile(
+            name="default",
+            retry=ProfileRetry(on_events=[RetryEvent.NO_CAPACITY], duration=Duration(3600)),
+            creation_policy=creation_policy,
+        ),
+    )
+    run = await create_run(
+        session=session,
+        project=project,
+        repo=repo,
+        user=user,
+        run_spec=run_spec,
+        submitted_at=get_current_datetime(),
+    )
+    return [
+        await create_job(session=session, run=run, job_num=job_num, waiting_master_job=job_num > 0)
+        for job_num in range(nodes)
+    ]
 
 
 @pytest.mark.asyncio

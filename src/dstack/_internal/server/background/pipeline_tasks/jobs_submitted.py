@@ -478,6 +478,8 @@ class _ExistingInstanceAssignment:
     fleet_id: uuid.UUID
     master_job_provisioning_data: Optional[JobProvisioningData]
     volumes: list[list[Volume]]
+    assign_node_group: bool = False
+    """Whether the job takes idle instances for all jobs of its node group at once."""
 
 
 @dataclass
@@ -611,11 +613,39 @@ async def _select_assignment(
     if fleet_model is None:
         return _NoFleetAssignment()
 
+    assign_node_group = False
+    if _can_assign_node_group(context=context, volumes=preconditions.prepared_job_volumes.volumes):
+        node_group_instance_offers = []
+        if fleet_instances_with_offers:
+            node_group_instance_offers = _select_node_group_instance_offers(
+                context=context,
+                volumes=preconditions.prepared_job_volumes.volumes,
+                fleet_model=fleet_model,
+                master_instance_offer=fleet_instances_with_offers[0],
+            )
+        missing_instances = len(context.jobs_to_provision) - len(node_group_instance_offers)
+        assign_node_group = missing_instances == 0
+        if not assign_node_group and (
+            creation_policy == CreationPolicy.REUSE
+            or not can_create_new_cloud_instance_in_fleet(
+                fleet_model, get_fleet_spec(fleet_model), count=missing_instances
+            )
+        ):
+            # Do not hold some nodes while waiting for the rest.
+            return _TerminateSubmittedJobResult(
+                reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+                message=(
+                    f"Not enough idle instances in fleet {fleet_model.name}"
+                    f" for {len(context.jobs_to_provision)} nodes"
+                ),
+            )
+
     if fleet_instances_with_offers:
         return _ExistingInstanceAssignment(
             fleet_id=fleet_model.id,
             master_job_provisioning_data=preconditions.master_job_provisioning_data,
             volumes=preconditions.prepared_job_volumes.volumes,
+            assign_node_group=assign_node_group,
         )
 
     if creation_policy == CreationPolicy.REUSE:
@@ -844,14 +874,47 @@ async def _apply_assignment_result(
                 await _reset_job_lock_for_retry(session=session, item=item)
                 return
 
-            instance_model, current_offer = current_instance_offers[0]
-            _assign_instance_to_job(
-                session=session,
-                job_model=job_model,
-                instance_model=instance_model,
-                offer=current_offer,
-                multinode=context.multinode,
-            )
+            job_instance_offers = [(job_model, *current_instance_offers[0])]
+            if assignment.assign_node_group:
+                node_group_instance_offers = _select_node_group_instance_offers(
+                    context=context,
+                    volumes=assignment.volumes,
+                    fleet_model=fleet_model,
+                    master_instance_offer=current_instance_offers[0],
+                )
+                other_job_models = None
+                if len(node_group_instance_offers) == len(context.jobs_to_provision):
+                    other_job_models = await _load_node_group_job_models(
+                        session=session,
+                        jobs=[job for job, _, _ in node_group_instance_offers[1:]],
+                    )
+                if other_job_models is None:
+                    # Like the vanished offers above: the instances are taken or locked by now.
+                    # Unlike there, the job is unlocked fully, and does not wait for capacity:
+                    # with many nodes, other pipelines may lock one of the instances on many
+                    # attempts in a row, and `RunPipeline` must be able to lock the run's jobs
+                    # between them.
+                    logger.debug(
+                        "%s: failed to lock instances for all jobs of the node group",
+                        fmt(context.job_model),
+                    )
+                    job_model.wait_reason = None
+                    await _mark_job_processed(session=session, job_model=job_model)
+                    return
+                job_instance_offers.extend(
+                    (other_job_model, instance_model, offer)
+                    for other_job_model, (_, instance_model, offer) in zip(
+                        other_job_models, node_group_instance_offers[1:]
+                    )
+                )
+            for assigned_job_model, instance_model, current_offer in job_instance_offers:
+                _assign_instance_to_job(
+                    session=session,
+                    job_model=assigned_job_model,
+                    instance_model=instance_model,
+                    offer=current_offer,
+                    multinode=context.multinode,
+                )
             await _mark_job_processed(session=session, job_model=job_model)
 
 
@@ -1352,6 +1415,79 @@ def _get_current_reusable_instance_offers(
         volumes=assignment.volumes,
         exclude_not_available=True,
     )
+
+
+def _can_assign_node_group(context: _SubmittedJobContext, volumes: list[list[Volume]]) -> bool:
+    """
+    Returns whether the job takes instances for all jobs of its node group at once,
+    so that a multi-node task does not hold some nodes while it waits for the rest.
+    Jobs with network volumes take instances one by one as before.
+    """
+    return len(context.jobs_to_provision) > 1 and not volumes
+
+
+def _select_node_group_instance_offers(
+    context: _SubmittedJobContext,
+    volumes: list[list[Volume]],
+    fleet_model: FleetModel,
+    master_instance_offer: tuple[InstanceModel, InstanceOfferWithAvailability],
+) -> list[tuple[Job, InstanceModel, InstanceOfferWithAvailability]]:
+    """
+    Picks a different instance for each job of the node group, the job's own first.
+    Stops at the first job without one, so the result may be shorter than the node group.
+    """
+    master_instance, _ = master_instance_offer
+    master_job_provisioning_data = get_instance_provisioning_data(master_instance)
+    job_instance_offers = [(context.job, *master_instance_offer)]
+    taken_instance_ids = {master_instance.id}
+    for job in context.jobs_to_provision:
+        if job.job_spec.job_num == context.job.job_spec.job_num:
+            continue
+        instance_offers = get_instance_offers_in_fleet(
+            fleet_model=fleet_model,
+            run_spec=context.run.run_spec,
+            job=job,
+            master_job_provisioning_data=master_job_provisioning_data,
+            volumes=volumes,
+            exclude_not_available=True,
+        )
+        instance_offer = next(
+            (o for o in instance_offers if o[0].id not in taken_instance_ids),
+            None,
+        )
+        if instance_offer is None:
+            break
+        taken_instance_ids.add(instance_offer[0].id)
+        job_instance_offers.append((job, *instance_offer))
+    return job_instance_offers
+
+
+async def _load_node_group_job_models(
+    session: AsyncSession,
+    jobs: list[Job],
+) -> Optional[list[JobModel]]:
+    """
+    Returns the job models of `jobs`, the other jobs of the node group, in the order of `jobs`,
+    or `None` if any of them no longer waits for an instance.
+
+    The jobs need no locks of their own while the master job is locked: the fetcher skips jobs
+    that wait for the master job, and `RunPipeline` locks either all jobs of the run or none.
+    """
+    job_model_ids = [job.job_submissions[-1].id for job in jobs]
+    res = await session.execute(
+        select(JobModel)
+        .where(
+            JobModel.id.in_(job_model_ids),
+            JobModel.status == JobStatus.SUBMITTED,
+            JobModel.waiting_master_job == True,
+            JobModel.instance_assigned == False,
+        )
+        .execution_options(populate_existing=True)
+    )
+    job_models_by_id = {job_model.id: job_model for job_model in res.scalars().all()}
+    if len(job_models_by_id) != len(job_model_ids):
+        return None
+    return [job_models_by_id[job_model_id] for job_model_id in job_model_ids]
 
 
 def _assign_instance_to_job(

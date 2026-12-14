@@ -556,8 +556,8 @@ class JobModel(PipelineModelMixin, BaseModel):
     wait_reason: Mapped[Optional[str]] = mapped_column(Text)
     """`wait_reason` is set while a submitted job of a queued task waits for capacity instead of
     failing with no capacity. It says why the job could not be placed on the last attempt.
-    Cleared when the job is assigned or fails to start. A job that is stopped while waiting
-    keeps it. `None` for jobs that never waited.
+    Cleared when the job is assigned, fails to start, or finds capacity that other pipelines have
+    locked for now. A job that is stopped while waiting keeps it. `None` for jobs that never waited.
     """
     disconnected_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime)
     """`disconnected_at` stores the first time connectivity issues were seen with the instance.

@@ -1026,7 +1026,10 @@ async def skip_fleet_min_processing_interval(session: AsyncSession, fleet_id: uu
     )
 
 
-def can_create_new_cloud_instance_in_fleet(fleet_model: FleetModel, fleet_spec: FleetSpec) -> bool:
+def can_create_new_cloud_instance_in_fleet(
+    fleet_model: FleetModel, fleet_spec: FleetSpec, count: int = 1
+) -> bool:
+    """Returns whether `count` new cloud instances fit into the fleet."""
     if fleet_spec.configuration.ssh_config is not None:
         return False
     active_instances = [i for i in fleet_model.instances if i.status.is_active()]
@@ -1035,7 +1038,7 @@ def can_create_new_cloud_instance_in_fleet(fleet_model: FleetModel, fleet_spec: 
     if (
         fleet_spec.configuration.nodes is not None
         and fleet_spec.configuration.nodes.max is not None
-        and len(active_instances) >= fleet_spec.configuration.nodes.max
+        and len(active_instances) + count > fleet_spec.configuration.nodes.max
     ):
         return False
     return True
