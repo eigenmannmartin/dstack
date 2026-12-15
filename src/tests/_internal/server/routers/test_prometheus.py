@@ -12,13 +12,10 @@ from dstack._internal.core.models.configurations import (
     DevEnvironmentConfiguration,
     TaskConfiguration,
 )
-from dstack._internal.core.models.duration import Duration
-from dstack._internal.core.models.profiles import Profile, ProfileRetry, RetryEvent
 from dstack._internal.core.models.runs import (
     JobProvisioningData,
     JobRuntimeData,
     JobStatus,
-    JobTerminationReason,
     RunStatus,
 )
 from dstack._internal.core.models.users import GlobalRole, ProjectRole
@@ -335,48 +332,20 @@ class TestGetPrometheusMetrics:
 
     async def test_returns_queue_metrics(self, session: AsyncSession, client: AsyncClient):
         user = await create_user(session=session, name="test-user", global_role=GlobalRole.USER)
-        project_1 = await _create_project(session, "project-1", user)
-        await _create_project(session, "project-2", user)
-        waiting_run = await _create_task_run(
-            session=session,
-            run_name="waiting",
-            project=project_1,
-            user=user,
-            status=RunStatus.SUBMITTED,
-            submitted_at=FAKE_NOW - timedelta(minutes=10),
+        project = await _create_project(session, "project-1", user)
+        task = TaskConfiguration(commands=["echo"])
+        submitted_at = FAKE_NOW - timedelta(minutes=10)
+        waiting_run = await _create_run(
+            session, "waiting", project, user, RunStatus.SUBMITTED, submitted_at, task
         )
-        await create_job(session=session, run=waiting_run, wait_reason="Fleet is at capacity")
-        retrying_run = await _create_task_run(
-            session=session,
-            run_name="retrying",
-            project=project_1,
-            user=user,
-            status=RunStatus.PENDING,
-            submitted_at=FAKE_NOW - timedelta(minutes=1),
+        # A scheduled run waits since it was triggered, not since it was submitted.
+        pending_run = await _create_run(
+            session, "pending", project, user, RunStatus.PENDING, submitted_at, task
         )
-        await create_job(
-            session=session,
-            run=retrying_run,
-            status=JobStatus.TERMINATED,
-            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-        )
+        pending_run.next_triggered_at = FAKE_NOW - timedelta(minutes=5)
+        await session.commit()
         # Runs that are not in the queue are not counted
-        running_run = await _create_task_run(
-            session=session,
-            run_name="running",
-            project=project_1,
-            user=user,
-            status=RunStatus.RUNNING,
-        )
-        await create_job(session=session, run=running_run, status=JobStatus.RUNNING)
-        dev_environment_run = await _create_run(
-            session=session,
-            run_name="dev-environment",
-            project=project_1,
-            user=user,
-            status=RunStatus.SUBMITTED,
-        )
-        await create_job(session=session, run=dev_environment_run)
+        await _create_run(session, "running", project, user, RunStatus.RUNNING, configuration=task)
 
         response = await client.get("/metrics")
 
@@ -384,22 +353,15 @@ class TestGetPrometheusMetrics:
         queue_metrics = "\n".join(
             line for line in response.text.splitlines() if "dstack_queue_" in line
         )
-        waiting_labels, retrying_labels = [
-            (
-                f'dstack_project_name="project-1",dstack_user_name="test-user",'
-                f'dstack_run_name="{run.run_name}",dstack_run_id="{run.id}"'
-            )
-            for run in [waiting_run, retrying_run]
-        ]
-        assert queue_metrics == dedent(f"""\
+        expected = dedent(f"""\
             # HELP dstack_queue_runs Number of task runs in the project queue
             # TYPE dstack_queue_runs gauge
             dstack_queue_runs{{dstack_project_name="project-1"}} 2.0
-            dstack_queue_runs{{dstack_project_name="project-2"}} 0.0
             # HELP dstack_queue_run_wait_seconds Seconds since the queued run was submitted or, if scheduled, triggered
             # TYPE dstack_queue_run_wait_seconds gauge
-            dstack_queue_run_wait_seconds{{{waiting_labels}}} 600.0
-            dstack_queue_run_wait_seconds{{{retrying_labels}}} 60.0""")
+            dstack_queue_run_wait_seconds{{dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="waiting",dstack_run_id="{waiting_run.id}"}} 600.0
+            dstack_queue_run_wait_seconds{{dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="pending",dstack_run_id="{pending_run.id}"}} 300.0""")
+        assert queue_metrics == expected
 
     @patch("prometheus_client.generate_latest", lambda: BASE_CLIENT_METRICS)
     async def test_returns_empty_response_if_no_runs(self, client: AsyncClient):
@@ -449,39 +411,13 @@ async def _create_run(
     user: UserModel,
     status: RunStatus,
     submitted_at: datetime = FAKE_NOW,
-) -> RunModel:
-    repo = await create_repo(session=session, project_id=project.id, repo_name=f"{run_name}-repo")
-    configuration = DevEnvironmentConfiguration(ide="vscode")
-    run_spec = get_run_spec(run_name=run_name, repo_id=repo.name, configuration=configuration)
-    return await create_run(
-        session=session,
-        project=project,
-        repo=repo,
-        user=user,
-        run_name=run_name,
-        run_spec=run_spec,
-        status=status,
-        submitted_at=submitted_at,
-    )
-
-
-async def _create_task_run(
-    session: AsyncSession,
-    run_name: str,
-    project: ProjectModel,
-    user: UserModel,
-    status: RunStatus,
-    submitted_at: datetime = FAKE_NOW,
+    configuration: Optional[TaskConfiguration] = None,
 ) -> RunModel:
     repo = await create_repo(session=session, project_id=project.id, repo_name=f"{run_name}-repo")
     run_spec = get_run_spec(
         run_name=run_name,
         repo_id=repo.name,
-        configuration=TaskConfiguration(commands=["echo"]),
-        profile=Profile(
-            name="default",
-            retry=ProfileRetry(on_events=[RetryEvent.NO_CAPACITY], duration=Duration(3600)),
-        ),
+        configuration=configuration or DevEnvironmentConfiguration(ide="vscode"),
     )
     return await create_run(
         session=session,

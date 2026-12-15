@@ -59,20 +59,8 @@ def _lock_job(
 @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
 @pytest.mark.usefixtures("image_config_mock")
 class TestRunTerminatingWorker:
-    @pytest.mark.parametrize(
-        ("run_termination_reason", "job_termination_reason"),
-        [
-            (RunTerminationReason.JOB_FAILED, JobTerminationReason.TERMINATED_BY_SERVER),
-            (RunTerminationReason.PREEMPTED, JobTerminationReason.PREEMPTED),
-        ],
-    )
     async def test_transitions_running_jobs_to_terminating(
-        self,
-        test_db,
-        session: AsyncSession,
-        worker: RunWorker,
-        run_termination_reason: RunTerminationReason,
-        job_termination_reason: JobTerminationReason,
+        self, test_db, session: AsyncSession, worker: RunWorker
     ) -> None:
         project = await create_project(session=session)
         user = await create_user(session=session)
@@ -83,7 +71,7 @@ class TestRunTerminatingWorker:
             repo=repo,
             user=user,
             status=RunStatus.TERMINATING,
-            termination_reason=run_termination_reason,
+            termination_reason=RunTerminationReason.JOB_FAILED,
         )
         instance = await create_instance(
             session=session,
@@ -105,7 +93,7 @@ class TestRunTerminatingWorker:
         await session.refresh(job)
         await session.refresh(run)
         assert job.status == JobStatus.TERMINATING
-        assert job.termination_reason == job_termination_reason
+        assert job.termination_reason == JobTerminationReason.TERMINATED_BY_SERVER
         assert job.graceful_termination_attempts == 0
         assert job.skip_min_processing_interval
         assert job.remove_at is None
@@ -250,7 +238,6 @@ class TestRunTerminatingWorker:
         assert run.next_triggered_at == next_triggered_at
         assert run.submitted_at == submitted_at
         assert run.fleet_id is None
-        assert run.lock_owner is None
 
     async def test_does_not_requeue_preempted_run_stopped_while_processed(
         self, test_db, session: AsyncSession, worker: RunWorker

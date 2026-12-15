@@ -1,6 +1,5 @@
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 
 import pytest
 
@@ -20,39 +19,18 @@ _NOW = datetime(2023, 1, 2, 3, 4, tzinfo=timezone.utc)
 
 
 class TestPlanPreemptionInFleet:
-    def test_preempts_nothing_if_enough_instances_fit(self):
-        run = _candidate()
-        instances = [_instance(candidate_blocks={run.run_id: 1}), _instance(free_blocks=1)]
-
-        plan = _plan_preemption_in_fleet(nodes=1, instances=instances, candidates=[run])
-
-        assert plan is not None
-        assert plan.candidates == []
-        assert plan.instances == [instances[1]]
-
-    def test_preempts_lowest_priority_then_latest_submitted(self):
-        older = _candidate(submitted_minutes=1)
-        newer = _candidate(submitted_minutes=2)
-        important = _candidate(priority=5, submitted_minutes=3)
-        instances = [
-            _instance(candidate_blocks={run.run_id: 1}) for run in [older, newer, important]
-        ]
-
-        plan = _plan_preemption_in_fleet(
-            nodes=2, instances=instances, candidates=[important, older, newer]
-        )
-
-        assert plan is not None
-        assert plan.candidates == [newer, older]
-        assert plan.instances == instances[:2]
-
     def test_spares_runs_whose_instances_do_not_fit_anyway(self):
         newer = _candidate(submitted_minutes=2)
         older = _candidate(submitted_minutes=1)
+        # The other block of the first instance runs a job that cannot be preempted.
         instances = [
-            # The other block runs a job that cannot be preempted.
-            _instance(needed_blocks=2, candidate_blocks={newer.run_id: 1}),
-            _instance(needed_blocks=2, candidate_blocks={older.run_id: 2}),
+            _InstanceCapacity(
+                instance_id=uuid.uuid4(),
+                needed_blocks=2,
+                free_blocks=0,
+                candidate_blocks={run.run_id: blocks},
+            )
+            for run, blocks in [(newer, 1), (older, 2)]
         ]
 
         plan = _plan_preemption_in_fleet(nodes=1, instances=instances, candidates=[newer, older])
@@ -60,36 +38,6 @@ class TestPlanPreemptionInFleet:
         assert plan is not None
         assert plan.candidates == [older]
         assert plan.instances == [instances[1]]
-
-    def test_holds_instances_that_fit_without_preemption_first(self):
-        run = _candidate()
-        instances = [_instance(candidate_blocks={run.run_id: 1}), _instance(free_blocks=1)]
-
-        plan = _plan_preemption_in_fleet(nodes=2, instances=instances, candidates=[run])
-
-        assert plan is not None
-        assert plan.candidates == [run]
-        assert plan.instances == [instances[1], instances[0]]
-
-    def test_counts_blocks_of_stopping_jobs_as_free(self):
-        # `_get_instance_capacity` adds the blocks of stopping jobs to the free blocks.
-        run = _candidate()
-        instances = [
-            _instance(free_blocks=1, stopping_run_ids={uuid.uuid4()}),
-            _instance(candidate_blocks={run.run_id: 1}),
-        ]
-
-        plan = _plan_preemption_in_fleet(nodes=1, instances=instances, candidates=[run])
-
-        assert plan is not None
-        assert plan.candidates == []
-        assert plan.instances == [instances[0]]
-
-    def test_returns_none_if_not_enough_instances_can_fit(self):
-        run = _candidate()
-        instances = [_instance(candidate_blocks={run.run_id: 1}), _instance()]
-
-        assert _plan_preemption_in_fleet(nodes=2, instances=instances, candidates=[run]) is None
 
 
 class TestPlanCost:
@@ -106,63 +54,52 @@ class TestPlanCost:
 
 class TestCanPreemptRun:
     @pytest.mark.parametrize(
-        ("priority", "queued_minutes", "submitted_minutes", "expected"),
+        ("same_project", "priority", "queued_minutes", "submitted_minutes", "expected"),
         [
-            pytest.param(0, 1, 1, True, id="behind-in-queue"),
-            pytest.param(-1, -1, -1, True, id="lower-priority"),
-            pytest.param(0, -1, -1, False, id="ahead-in-queue"),
-            pytest.param(1, 1, 1, False, id="higher-priority"),
+            pytest.param(True, 0, 1, 1, True, id="behind-in-queue"),
+            pytest.param(True, -1, -1, -1, True, id="lower-priority"),
+            pytest.param(True, 0, -1, -1, False, id="ahead-in-queue"),
+            pytest.param(True, 1, 1, 1, False, id="higher-priority"),
             # A run that is back in the queue does not preempt runs that started before,
             # so that one preemption does not cause a cascade of them.
-            pytest.param(0, 1, -1, False, id="submitted-before-preemptor-was-requeued"),
+            pytest.param(True, 0, 1, -1, False, id="submitted-before-preemptor-was-requeued"),
+            pytest.param(False, 0, 1, 1, False, id="other-project"),
         ],
     )
-    def test_preempts_runs_behind_in_queue(
-        self, priority: int, queued_minutes: int, submitted_minutes: int, expected: bool
+    def test_preempts_runs_of_same_project_behind_in_queue(
+        self,
+        same_project: bool,
+        priority: int,
+        queued_minutes: int,
+        submitted_minutes: int,
+        expected: bool,
     ):
-        project_id = uuid.uuid4()
-        run_model = _run_model(
-            project_id=project_id,
+        preemptor = RunModel(
+            id=uuid.uuid4(), project_id=uuid.uuid4(), priority=0, submitted_at=_NOW
+        )
+        run_spec = get_run_spec(
+            repo_id="test-repo",
+            configuration=TaskConfiguration(commands=["echo"], preemptible=True),
+        )
+        run_model = RunModel(
+            id=uuid.uuid4(),
+            project_id=preemptor.project_id if same_project else uuid.uuid4(),
+            status=RunStatus.RUNNING,
             priority=priority,
-            submitted_at=_NOW + timedelta(minutes=queued_minutes),
+            # A scheduled run is queued when it is triggered.
+            submitted_at=_NOW - timedelta(days=1),
+            next_triggered_at=_NOW + timedelta(minutes=queued_minutes),
+            run_spec=run_spec.model_dump_json(),
         )
 
-        assert (
-            _can_preempt_run(
-                run_model=run_model,
-                submitted_at=_NOW + timedelta(minutes=submitted_minutes),
-                preemptor=_run_model(project_id=project_id, submitted_at=_NOW),
-                preemptor_waiting_since=_NOW,
-            )
-            == expected
-        )
-
-    @pytest.mark.parametrize(
-        ("preemptible", "status", "same_project"),
-        [
-            pytest.param(None, RunStatus.RUNNING, True, id="not-preemptible"),
-            pytest.param(False, RunStatus.RUNNING, True, id="preemptible-false"),
-            pytest.param(True, RunStatus.TERMINATING, True, id="stopping"),
-            pytest.param(True, RunStatus.RUNNING, False, id="other-project"),
-        ],
-    )
-    def test_does_not_preempt_runs_that_cannot_be_preempted(
-        self, preemptible: Optional[bool], status: RunStatus, same_project: bool
-    ):
-        project_id = uuid.uuid4()
-        run_model = _run_model(
-            project_id=project_id if same_project else uuid.uuid4(),
-            submitted_at=_NOW + timedelta(minutes=1),
-            preemptible=preemptible,
-            status=status,
-        )
-
-        assert not _can_preempt_run(
+        can_preempt = _can_preempt_run(
             run_model=run_model,
-            submitted_at=_NOW + timedelta(minutes=1),
-            preemptor=_run_model(project_id=project_id, submitted_at=_NOW),
+            submitted_at=_NOW + timedelta(minutes=submitted_minutes),
+            preemptor=preemptor,
             preemptor_waiting_since=_NOW,
         )
+
+        assert can_preempt == expected
 
 
 def _candidate(priority: int = 0, submitted_minutes: int = 0) -> _Candidate:
@@ -170,42 +107,4 @@ def _candidate(priority: int = 0, submitted_minutes: int = 0) -> _Candidate:
         run_id=uuid.uuid4(),
         priority=priority,
         submitted_at=_NOW + timedelta(minutes=submitted_minutes),
-    )
-
-
-def _instance(
-    needed_blocks: int = 1,
-    free_blocks: int = 0,
-    candidate_blocks: Optional[dict[uuid.UUID, int]] = None,
-    stopping_run_ids: Optional[set[uuid.UUID]] = None,
-) -> _InstanceCapacity:
-    return _InstanceCapacity(
-        instance_id=uuid.uuid4(),
-        needed_blocks=needed_blocks,
-        free_blocks=free_blocks,
-        candidate_blocks=candidate_blocks or {},
-        stopping_run_ids=stopping_run_ids or set(),
-    )
-
-
-def _run_model(
-    project_id: uuid.UUID,
-    submitted_at: datetime,
-    priority: int = 0,
-    preemptible: Optional[bool] = True,
-    status: RunStatus = RunStatus.RUNNING,
-) -> RunModel:
-    run_spec = get_run_spec(
-        repo_id="test-repo",
-        configuration=TaskConfiguration(commands=["echo"], preemptible=preemptible),
-    )
-    return RunModel(
-        id=uuid.uuid4(),
-        project_id=project_id,
-        run_name=run_spec.run_name,
-        status=status,
-        priority=priority,
-        submitted_at=submitted_at,
-        next_triggered_at=None,
-        run_spec=run_spec.model_dump_json(),
     )

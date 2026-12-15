@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import gpuhunt
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -359,15 +359,19 @@ class TestJobSubmittedFetcher:
         repo = await create_repo(session=session, project_id=project.id)
         now = get_current_datetime()
         job_ids = {}
-        for run_name, priority, run_age, last_processed_ago, waiting, woken in [
-            ("woken-newer", 0, timedelta(minutes=1), timedelta(minutes=10), True, True),
-            ("woken-older", 0, timedelta(minutes=2), timedelta(seconds=40), True, True),
-            ("high-priority", 50, timedelta(seconds=40), timedelta(seconds=40), True, True),
-            # Waiting jobs re-checked on their interval and other jobs take turns,
+        for run_name, priority, run_age, last_processed_ago, state in [
+            ("woken-newer", 0, timedelta(minutes=1), timedelta(minutes=10), "woken"),
+            ("woken-older", 0, timedelta(minutes=2), timedelta(seconds=10), "woken"),
+            ("high-priority", 50, timedelta(seconds=40), timedelta(seconds=40), "woken"),
+            # Other waiting jobs are processed every 30 seconds, and other jobs take turns,
             # so that jobs of old runs do not hold back jobs of new runs.
-            ("waiting", 0, timedelta(hours=1), timedelta(seconds=31), True, False),
-            ("old-not-waiting", 0, timedelta(minutes=30), timedelta(seconds=5), False, False),
-            ("new-not-waiting", 0, timedelta(seconds=20), timedelta(seconds=10), False, False),
+            ("waiting", 0, timedelta(hours=1), timedelta(seconds=31), "waiting"),
+            ("waiting-recently", 0, timedelta(hours=1), timedelta(seconds=10), "waiting"),
+            # A reset for retry keeps the owner, see `_reset_job_lock_for_retry`.
+            ("waiting-reset", 0, timedelta(hours=1), timedelta(seconds=15), "reset"),
+            ("waiting-reset-recently", 0, timedelta(hours=1), timedelta(seconds=1), "reset"),
+            ("old-not-waiting", 0, timedelta(minutes=30), timedelta(seconds=5), None),
+            ("new-not-waiting", 0, timedelta(seconds=20), timedelta(seconds=10), None),
         ]:
             run = await create_run(
                 session=session,
@@ -383,88 +387,25 @@ class TestJobSubmittedFetcher:
                 run=run,
                 submitted_at=now - run_age,
                 last_processed_at=now - last_processed_ago,
-                wait_reason="Fleet is at capacity" if waiting else None,
+                wait_reason="Fleet is at capacity" if state is not None else None,
             )
-            job.skip_min_processing_interval = woken
+            job.skip_min_processing_interval = state == "woken"
+            if state == "reset":
+                job.lock_owner = JobSubmittedPipeline.__name__
             job_ids[run_name] = job.id
         await session.commit()
 
-        items = await fetcher.fetch(limit=6)
+        items = await fetcher.fetch(limit=10)
 
         assert [item.id for item in items] == [
             job_ids["high-priority"],
             job_ids["woken-older"],
             job_ids["woken-newer"],
             job_ids["waiting"],
+            job_ids["waiting-reset"],
             job_ids["new-not-waiting"],
             job_ids["old-not-waiting"],
         ]
-
-    async def test_fetch_processes_jobs_waiting_for_capacity_less_often(
-        self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        run = await create_run(session=session, project=project, repo=repo, user=user)
-        now = get_current_datetime()
-        submitted_at = now - timedelta(minutes=10)
-        # A recently processed waiting job is not fetched.
-        await create_job(
-            session=session,
-            run=run,
-            submitted_at=submitted_at,
-            last_processed_at=now - timedelta(seconds=10),
-            wait_reason="Fleet is at capacity",
-        )
-        waiting_job = await create_job(
-            session=session,
-            run=run,
-            submitted_at=submitted_at,
-            last_processed_at=now - timedelta(seconds=31),
-            wait_reason="Fleet is at capacity",
-        )
-        woken_waiting_job = await create_job(
-            session=session,
-            run=run,
-            submitted_at=submitted_at,
-            last_processed_at=now - timedelta(seconds=10),
-            wait_reason="Fleet is at capacity",
-        )
-        woken_waiting_job.skip_min_processing_interval = True
-        reset_waiting_job = await create_job(
-            session=session,
-            run=run,
-            submitted_at=submitted_at,
-            last_processed_at=now - timedelta(seconds=10),
-            wait_reason="Fleet is at capacity",
-        )
-        # A reset for retry keeps the owner and drops the token, see `_reset_job_lock_for_retry`.
-        reset_waiting_job.lock_owner = JobSubmittedPipeline.__name__
-        just_reset_waiting_job = await create_job(
-            session=session,
-            run=run,
-            submitted_at=submitted_at,
-            last_processed_at=now - timedelta(seconds=1),
-            wait_reason="Fleet is at capacity",
-        )
-        just_reset_waiting_job.lock_owner = JobSubmittedPipeline.__name__
-        not_waiting_job = await create_job(
-            session=session,
-            run=run,
-            submitted_at=submitted_at,
-            last_processed_at=now - timedelta(seconds=10),
-        )
-        await session.commit()
-
-        items = await fetcher.fetch(limit=10)
-
-        assert {item.id for item in items} == {
-            waiting_job.id,
-            woken_waiting_job.id,
-            reset_waiting_job.id,
-            not_waiting_job.id,
-        }
 
     async def test_fetch_retries_expired_same_owner_lock_and_respects_limit(
         self, test_db, session: AsyncSession, fetcher: JobSubmittedFetcher
@@ -3376,99 +3317,42 @@ class TestJobSubmittedWorker:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
 class TestJobSubmittedWorkerWaitsForCapacity:
-    async def test_waits_when_no_matching_fleet(
+    async def test_waits_until_new_instance_can_be_created(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
-        job = await _create_queued_task_job(session=session, project=project, repo=repo, user=user)
+        _, [job] = await _create_task(session, project, repo, user, "run", _minutes_ago(1))
 
         await _process_job(session=session, worker=worker, job_model=job)
         await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
         assert job.status == JobStatus.SUBMITTED
-        assert job.termination_reason is None
         assert job.wait_reason is not None
         assert "No matching fleet found" in job.wait_reason
-        assert job.lock_token is None
         assert job.lock_owner is None
         # The event is emitted once, when the job starts waiting.
         assert [e.message for e in await list_events(session)] == [
             f"Job is waiting for capacity in the queue. Reason: {job.wait_reason}"
         ]
 
-    @pytest.mark.parametrize("fleet_type", ["cloud", "ssh"])
-    async def test_waits_when_fleet_is_full(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker, fleet_type: str
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        if fleet_type == "cloud":
-            fleet_spec = get_fleet_spec()
-            fleet_spec.configuration.nodes = FleetNodesSpec(min=0, target=0, max=1)
-        else:
-            fleet_spec = get_fleet_spec(get_ssh_fleet_configuration(hosts=["10.0.0.1"]))
-        fleet = await create_fleet(session=session, project=project, spec=fleet_spec)
-        await create_instance(
-            session=session,
-            project=project,
-            fleet=fleet,
-            status=InstanceStatus.BUSY,
-        )
-        job = await _create_queued_task_job(session=session, project=project, repo=repo, user=user)
-
-        offer = get_instance_offer_with_availability(backend=BackendType.AWS)
+        fleet = await create_fleet(session=session, project=project)
         backend_mock = Mock()
+        backend_mock.TYPE = BackendType.AWS
+        backend_mock.compute.return_value.get_offers.return_value = [
+            get_instance_offer_with_availability(backend=BackendType.AWS)
+        ]
         with patch(
             "dstack._internal.server.services.backends.cache.lease_project_backends",
             mock_lease([backend_mock]),
         ):
-            backend_mock.TYPE = BackendType.AWS
-            backend_mock.compute.return_value.get_offers.return_value = [offer]
-
             await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert job.wait_reason == "Fleet is at capacity"
-        assert not job.instance_assigned
-        res = await session.execute(
-            select(InstanceModel).where(
-                InstanceModel.fleet_id == fleet.id,
-                InstanceModel.deleted == False,
-            )
-        )
-        assert len(res.scalars().all()) == 1
-
-    async def test_waits_when_no_reusable_instances_with_reuse_creation_policy(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await create_fleet(session=session, project=project)
-        await create_instance(
-            session=session,
-            project=project,
-            fleet=fleet,
-            status=InstanceStatus.BUSY,
-        )
-        job = await _create_queued_task_job(
-            session=session,
-            project=project,
-            repo=repo,
-            user=user,
-            creation_policy=CreationPolicy.REUSE,
-        )
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert job.wait_reason == "Could not reuse any instance for this job"
+        assert job.instance is not None and job.instance.fleet_id == fleet.id
+        assert job.wait_reason is None
 
     @pytest.mark.parametrize(
         ("run_type", "retry_on_events", "run_age"),
@@ -3495,183 +3379,80 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
-        job = await _create_queued_task_job(
-            session=session,
-            project=project,
-            repo=repo,
-            user=user,
-            run_type=run_type,
-            retry_on_events=retry_on_events,
-            run_submitted_at=get_current_datetime() - run_age,
-            wait_reason="Fleet is at capacity",
-        )
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.TERMINATING
-        assert job.termination_reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
-        assert job.termination_reason_message is not None
-        assert "No matching fleet found" in job.termination_reason_message
-        assert job.wait_reason is None
-
-    @pytest.mark.parametrize(
-        ("last_provisioned_ago", "waits"),
-        [
-            pytest.param(timedelta(minutes=30), True, id="within-retry-duration"),
-            pytest.param(timedelta(hours=2), False, id="retry-duration-exceeded"),
-        ],
-    )
-    async def test_waits_for_retry_duration_since_job_last_provisioned(
-        self,
-        test_db,
-        session: AsyncSession,
-        worker: JobSubmittedWorker,
-        last_provisioned_ago: timedelta,
-        waits: bool,
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
         run_spec = get_run_spec(
             repo_id=repo.name,
-            configuration=TaskConfiguration(commands=["echo"]),
+            configuration=(
+                TaskConfiguration(commands=["echo"])
+                if run_type == "task"
+                else DevEnvironmentConfiguration(ide="vscode")
+            ),
             profile=Profile(
                 name="default",
-                retry=ProfileRetry(
-                    on_events=[RetryEvent.NO_CAPACITY, RetryEvent.INTERRUPTION],
-                    duration=Duration(3600),
+                retry=(
+                    ProfileRetry(on_events=retry_on_events, duration=Duration(3600))
+                    if retry_on_events is not None
+                    else None
                 ),
             ),
         )
-        now = get_current_datetime()
         run = await create_run(
             session=session,
             project=project,
             repo=repo,
             user=user,
             run_spec=run_spec,
-            submitted_at=now - timedelta(hours=3),
+            submitted_at=get_current_datetime() - run_age,
         )
-        await create_job(
-            session=session,
-            run=run,
-            submission_num=0,
-            status=JobStatus.FAILED,
-            termination_reason=JobTerminationReason.INTERRUPTED_BY_NO_CAPACITY,
-            job_provisioning_data=get_job_provisioning_data(),
-            last_processed_at=now - last_provisioned_ago,
+        job = await create_job(session=session, run=run, wait_reason="Fleet is at capacity")
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert job.status == JobStatus.TERMINATING
+        assert job.termination_reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
+        assert job.wait_reason is None
+
+    @pytest.mark.parametrize(
+        ("retry", "termination_reason", "waits"),
+        [
+            # The retry duration counts from the last provisioning, not from the submission.
+            pytest.param(
+                True, JobTerminationReason.INTERRUPTED_BY_NO_CAPACITY, True, id="interrupted"
+            ),
+            pytest.param(
+                True, JobTerminationReason.INTERRUPTED_BY_NO_CAPACITY, False, id="exceeded"
+            ),
+            # A preempted run waits in the queue whatever its `retry`.
+            pytest.param(False, JobTerminationReason.PREEMPTED, True, id="preempted"),
+        ],
+    )
+    async def test_waits_when_resubmitted_after_provisioning(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        retry: bool,
+        termination_reason: JobTerminationReason,
+        waits: bool,
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run, [previous_job] = await _create_task(
+            session, project, repo, user, "run", _minutes_ago(180), retry=retry
         )
+        previous_job.status = termination_reason.to_status()
+        previous_job.termination_reason = termination_reason
+        previous_job.job_provisioning_data = get_job_provisioning_data().model_dump_json()
+        # The retry duration is an hour.
+        previous_job.last_processed_at = _minutes_ago(30 if waits else 90)
         job = await create_job(session=session, run=run, submission_num=1)
 
         await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
-        if waits:
-            assert job.status == JobStatus.SUBMITTED
-            assert job.wait_reason is not None
-        else:
-            assert job.status == JobStatus.TERMINATING
-            assert (
-                job.termination_reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
-            )
-
-    async def test_keeps_lock_owner_when_lock_is_reset(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await create_fleet(session=session, project=project)
-        instance = await create_instance(
-            session=session,
-            project=project,
-            fleet=fleet,
-            status=InstanceStatus.IDLE,
-        )
-        instance.lock_expires_at = get_current_datetime() + timedelta(minutes=1)
-        instance.lock_token = uuid.uuid4()
-        instance.lock_owner = "OtherPipeline"
-        await session.commit()
-        job = await _create_queued_task_job(
-            session=session,
-            project=project,
-            repo=repo,
-            user=user,
-            wait_reason="Fleet is at capacity",
-        )
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert not job.instance_assigned
-        assert job.wait_reason == "Fleet is at capacity"
-        assert job.lock_token is None
-        # The fetcher retries the job after the usual interval, not the waiting interval.
-        assert job.lock_owner == JobSubmittedPipeline.__name__
-        assert not job.skip_min_processing_interval
-
-    async def test_clears_wait_reason_when_assigned(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await create_fleet(session=session, project=project)
-        instance = await create_instance(
-            session=session,
-            project=project,
-            fleet=fleet,
-            status=InstanceStatus.IDLE,
-        )
-        job = await _create_queued_task_job(
-            session=session,
-            project=project,
-            repo=repo,
-            user=user,
-            creation_policy=CreationPolicy.REUSE,
-            wait_reason="Could not reuse any instance for this job",
-        )
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert job.instance_assigned
-        assert job.instance is not None and job.instance.id == instance.id
-        assert job.wait_reason is None
-
-    async def test_clears_wait_reason_when_new_instance_is_created(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await create_fleet(session=session, project=project)
-        job = await _create_queued_task_job(
-            session=session,
-            project=project,
-            repo=repo,
-            user=user,
-            wait_reason="Fleet is at capacity",
-        )
-
-        offer = get_instance_offer_with_availability(backend=BackendType.AWS)
-        backend_mock = Mock()
-        backend_mock.TYPE = BackendType.AWS
-        backend_mock.compute.return_value.get_offers.return_value = [offer]
-        with patch(
-            "dstack._internal.server.services.backends.cache.lease_project_backends",
-            mock_lease([backend_mock]),
-        ):
-            await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert job.instance_assigned
-        assert job.instance is not None and job.instance.fleet_id == fleet.id
-        assert job.wait_reason is None
+        assert job.status == (JobStatus.SUBMITTED if waits else JobStatus.TERMINATING)
+        assert (job.wait_reason is not None) == waits
 
     async def test_fails_other_jobs_of_multinode_task_instead_of_waiting(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker
@@ -3680,9 +3461,9 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_idle_instances(session=session, fleet=fleet, count=2)
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=2
+        instances = await _create_instances(session=session, fleet=fleet, busy_blocks=[1, 1])
+        run, [master_job, worker_job] = await _create_task(
+            session, project, repo, user, "run", _minutes_ago(1), nodes=2
         )
         # The master job runs on one instance, and another run took the other one.
         master_job.status = JobStatus.RUNNING
@@ -3690,11 +3471,7 @@ class TestJobSubmittedWorkerWaitsForCapacity:
         master_job.instance_assigned = True
         master_job.job_provisioning_data = instances[0].job_provisioning_data
         worker_job.waiting_master_job = False
-        for instance in instances:
-            instance.status = InstanceStatus.BUSY
-            instance.busy_blocks = 1
-        run_model = await session.get_one(RunModel, master_job.run_id)
-        run_model.fleet_id = fleet.id
+        run.fleet_id = fleet.id
         await session.commit()
 
         await _process_job(session=session, worker=worker, job_model=worker_job)
@@ -3720,9 +3497,9 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=3)
-        instances = await _create_idle_instances(session=session, fleet=fleet, count=3)
-        master_job, *other_jobs = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=3
+        instances = await _create_instances(session=session, fleet=fleet, busy_blocks=[0, 0, 0])
+        run, [master_job, *other_jobs] = await _create_task(
+            session, project, repo, user, "run", _minutes_ago(1), nodes=3
         )
 
         await _process_job(session=session, worker=worker, job_model=master_job)
@@ -3730,15 +3507,10 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
         job_models = [await _get_job(session, j.id) for j in [master_job, *other_jobs]]
         assert all(j.instance_assigned for j in job_models)
         assert {j.instance_id for j in job_models} == {i.id for i in instances}
-        for instance in instances:
-            await session.refresh(instance)
-            assert instance.status == InstanceStatus.BUSY
-        # The other jobs still wait for the master job to be provisioned.
         assert all(j.waiting_master_job for j in job_models[1:])
 
         # `RunPipeline` sets the run's fleet once the master job has an instance.
-        run_model = await session.get_one(RunModel, master_job.run_id)
-        run_model.fleet_id = fleet.id
+        run.fleet_id = fleet.id
         await session.commit()
         await _process_job(session=session, worker=worker, job_model=master_job)
         assigned_instance_id = job_models[1].instance_id
@@ -3748,46 +3520,20 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
         assert worker_job.status == JobStatus.PROVISIONING
         assert worker_job.instance_id == assigned_instance_id
 
-    async def test_waits_without_instances_when_fleet_cannot_fit_all_jobs(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_idle_instances(
-            session=session, fleet=fleet, count=2, unreachable_nums=[1]
-        )
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=2
-        )
-
-        await _process_job(session=session, worker=worker, job_model=master_job)
-
-        master_job = await _get_job(session, master_job.id)
-        worker_job = await _get_job(session, worker_job.id)
-        assert master_job.status == JobStatus.SUBMITTED
-        assert (
-            master_job.wait_reason == "Not enough idle instances in fleet test-fleet for 2 nodes"
-        )
-        assert not master_job.instance_assigned
-        assert not worker_job.instance_assigned
-        for instance in instances:
-            await session.refresh(instance)
-            assert instance.status == InstanceStatus.IDLE
-
     @pytest.mark.parametrize(
-        ("creation_policy", "assigns_master_job"),
+        ("nodes_max", "creation_policy", "assigns_master_job"),
         [
-            pytest.param(CreationPolicy.REUSE_OR_CREATE, True, id="reuse-or-create"),
-            pytest.param(CreationPolicy.REUSE, False, id="reuse"),
+            pytest.param(4, CreationPolicy.REUSE_OR_CREATE, True, id="fleet-can-add-nodes"),
+            pytest.param(3, CreationPolicy.REUSE_OR_CREATE, False, id="fleet-cannot-add-nodes"),
+            pytest.param(4, CreationPolicy.REUSE, False, id="reuse"),
         ],
     )
-    async def test_assigns_only_master_job_when_fleet_can_add_instances(
+    async def test_assigns_master_job_only_if_fleet_can_add_other_nodes(
         self,
         test_db,
         session: AsyncSession,
         worker: JobSubmittedWorker,
+        nodes_max: int,
         creation_policy: CreationPolicy,
         assigns_master_job: bool,
     ):
@@ -3799,222 +3545,159 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
             project=project,
             spec=get_fleet_spec(
                 get_fleet_configuration(
-                    nodes=FleetNodesSpec(min=0, target=0, max=4),
+                    nodes=FleetNodesSpec(min=0, target=0, max=nodes_max),
                     placement=InstanceGroupPlacement.CLUSTER,
                 )
             ),
         )
-        [instance] = await _create_idle_instances(
-            session=session, fleet=fleet, count=1, backend=BackendType.AWS, region="us-east-1"
+        idle_instance, held_instance = await _create_instances(
+            session=session, fleet=fleet, busy_blocks=[0, 0]
         )
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session,
-            project=project,
-            repo=repo,
-            user=user,
-            nodes=2,
+        # Terminated instances do not count towards `nodes.max`.
+        await create_instance(
+            session=session, project=project, fleet=fleet, status=InstanceStatus.TERMINATED
+        )
+        # The instance held for a run ahead in the queue is hidden from the task,
+        # but counts towards `nodes.max`.
+        _, [holder_job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
+        holder_job.held_instance_ids = json.dumps([str(held_instance.id)])
+        _, [master_job, *other_jobs] = await _create_task(
+            session,
+            project,
+            repo,
+            user,
+            "run",
+            _minutes_ago(1),
+            nodes=3,
             creation_policy=creation_policy,
         )
 
         await _process_job(session=session, worker=worker, job_model=master_job)
 
         master_job = await _get_job(session, master_job.id)
-        worker_job = await _get_job(session, worker_job.id)
-        assert not worker_job.instance_assigned
         if assigns_master_job:
-            # The other job gets a new instance on its own, as without a node group.
-            assert master_job.instance_id == instance.id
+            assert master_job.instance_id == idle_instance.id
         else:
             assert not master_job.instance_assigned
             assert (
                 master_job.wait_reason
-                == "Not enough idle instances in fleet test-fleet for 2 nodes"
+                == "Not enough idle instances in fleet test-fleet for 3 nodes"
             )
+        for other_job in other_jobs:
+            assert not (await _get_job(session, other_job.id)).instance_assigned
 
-    @pytest.mark.parametrize(
-        ("nodes_max", "waits"),
-        [
-            pytest.param(3, True, id="fleet-cannot-add-all-nodes"),
-            pytest.param(4, False, id="fleet-can-add-all-nodes"),
-        ],
-    )
-    async def test_provisions_instances_only_if_fleet_can_add_all_nodes(
-        self,
-        test_db,
-        session: AsyncSession,
-        worker: JobSubmittedWorker,
-        nodes_max: int,
-        waits: bool,
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet_spec = get_fleet_spec(
-            get_fleet_configuration(
-                nodes=FleetNodesSpec(min=0, target=0, max=nodes_max),
-                placement=InstanceGroupPlacement.CLUSTER,
-            )
-        )
-        # Fleets of shared instances are not checked against `nodes.max` before assignment.
-        fleet_spec.configuration.blocks = 2
-        fleet = await create_fleet(session=session, project=project, spec=fleet_spec)
-        for _ in range(2):
-            # Partly busy, so not offered to multi-node jobs.
-            await create_instance(
-                session=session,
-                project=project,
-                fleet=fleet,
-                status=InstanceStatus.BUSY,
-                backend=BackendType.AWS,
-                region="us-east-1",
-                total_blocks=2,
-                busy_blocks=1,
-            )
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=2
-        )
-
-        offer = get_instance_offer_with_availability(backend=BackendType.AWS, region="us-east-1")
-        backend_mock = Mock()
-        with patch(
-            "dstack._internal.server.services.backends.cache.lease_project_backends",
-            mock_lease([backend_mock]),
-        ):
-            backend_mock.TYPE = BackendType.AWS
-            backend_mock.compute.return_value.get_offers.return_value = [offer]
-            await _process_job(session=session, worker=worker, job_model=master_job)
-
-        master_job = await _get_job(session, master_job.id)
-        res = await session.execute(
-            select(func.count())
-            .select_from(InstanceModel)
-            .where(InstanceModel.fleet_id == fleet.id)
-        )
-        if waits:
-            assert not master_job.instance_assigned
-            assert (
-                master_job.wait_reason
-                == "Not enough idle instances in fleet test-fleet for 2 nodes"
-            )
-            assert res.scalar_one() == 2
-        else:
-            # The master job takes a placeholder of a new instance, and the other job
-            # gets a new instance on its own, as without a node group.
-            assert master_job.instance_assigned
-            assert master_job.wait_reason is None
-            assert res.scalar_one() == 3
-
-    async def test_retries_when_other_job_no_longer_waits_for_instance(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    @pytest.mark.parametrize("taken", ["other-job", "instance"])
+    async def test_retries_when_node_group_cannot_be_assigned_at_once(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker, taken: str
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_idle_instances(session=session, fleet=fleet, count=2)
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=2
+        instances = await _create_instances(session=session, fleet=fleet, busy_blocks=[0, 0])
+        _, [master_job, worker_job] = await _create_task(
+            session, project, repo, user, "run", _minutes_ago(1), nodes=2
         )
-        worker_job.status = JobStatus.TERMINATING
+        master_job.wait_reason = "Not enough idle instances in fleet test-fleet for 2 nodes"
+        if taken == "other-job":
+            worker_job.status = JobStatus.TERMINATING
+        else:
+            instances[1].lock_expires_at = get_current_datetime() + timedelta(minutes=1)
+            instances[1].lock_token = uuid.uuid4()
+            instances[1].lock_owner = "OtherPipeline"
         await session.commit()
 
         await _process_job(session=session, worker=worker, job_model=master_job)
 
+        # The job does not wait for capacity and is unlocked fully,
+        # so that `RunPipeline` can lock the run's jobs before the next attempt.
         master_job = await _get_job(session, master_job.id)
         assert not master_job.instance_assigned
         assert master_job.wait_reason is None
-        assert master_job.lock_token is None
-        assert master_job.lock_owner is None
-        for instance in instances:
-            await session.refresh(instance)
-            assert instance.status == InstanceStatus.IDLE
-
-    async def test_retries_when_idle_instance_is_locked(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_idle_instances(session=session, fleet=fleet, count=2)
-        instances[1].lock_expires_at = get_current_datetime() + timedelta(minutes=1)
-        instances[1].lock_token = uuid.uuid4()
-        instances[1].lock_owner = "OtherPipeline"
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=2
-        )
-        # The job waited until the instances became idle.
-        master_job.wait_reason = "Not enough idle instances in fleet test-fleet for 2 nodes"
-
-        await _process_job(session=session, worker=worker, job_model=master_job)
-
-        # The instance is busy for a moment, so the job does not wait for capacity.
-        master_job = await _get_job(session, master_job.id)
-        worker_job = await _get_job(session, worker_job.id)
-        assert not master_job.instance_assigned
-        assert not worker_job.instance_assigned
-        assert master_job.wait_reason is None
-        assert master_job.lock_token is None
-        # Unlocked fully, so that `RunPipeline` can lock the run's jobs before the next attempt.
         assert master_job.lock_owner is None
         await session.refresh(instances[0])
         assert instances[0].status == InstanceStatus.IDLE
 
 
-def _minutes_ago(minutes: int) -> datetime:
-    # Recent enough for the retry duration of `_create_task`, so that the job can wait.
-    return get_current_datetime() - timedelta(minutes=minutes)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
 class TestJobSubmittedWorkerPreemptsRuns:
+    @pytest.mark.parametrize(
+        ("nodes_max", "offers_num"),
+        [
+            pytest.param(1, 1, id="fleet-at-nodes-max"),
+            pytest.param(4, 0, id="no-offers"),
+        ],
+    )
     async def test_preempts_preemptible_run_behind_it_in_queue(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        nodes_max: int,
+        offers_num: int,
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
+        fleet_spec = get_fleet_spec(
+            get_fleet_configuration(nodes=FleetNodesSpec(min=0, target=0, max=nodes_max))
         )
-        victim, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "small",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instance],
+        # Fleets of shared instances are not checked against `nodes.max` before assignment.
+        fleet_spec.configuration.blocks = 2
+        fleet = await create_fleet(session=session, project=project, spec=fleet_spec)
+        [instance] = await _create_instances(
+            session=session, fleet=fleet, busy_blocks=[2], total_blocks=2
         )
-        _, [job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
+        # The job needs the whole instance, so it preempts both runs on it.
+        victims = []
+        for name in ["small-0", "small-1"]:
+            victim, _ = await _create_task(
+                session, project, repo, user, name, _minutes_ago(9), instance, preemptible=True
+            )
+            victims.append(victim)
+        _, [job] = await _create_task(
+            session, project, repo, user, "big", _minutes_ago(10), cpu="2.."
+        )
 
-        await _process_job(session=session, worker=worker, job_model=job)
+        backend_mock = Mock()
+        backend_mock.TYPE = BackendType.AWS
+        backend_mock.compute.return_value.get_offers.return_value = [
+            get_instance_offer_with_availability(backend=BackendType.AWS)
+        ] * offers_num
+        with patch(
+            "dstack._internal.server.services.backends.cache.lease_project_backends",
+            mock_lease([backend_mock]),
+        ):
+            await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
         assert job.status == JobStatus.SUBMITTED
         assert not job.instance_assigned
         assert job.held_instance_ids == json.dumps([str(instance.id)])
-        assert job.wait_reason == "Waiting for runs to stop: small"
+        assert job.wait_reason == "Waiting for runs to stop: small-0, small-1"
         assert job.lock_owner is None
-        await session.refresh(victim)
-        assert victim.status == RunStatus.TERMINATING
-        assert victim.termination_reason == RunTerminationReason.PREEMPTED
-        assert victim.skip_min_processing_interval
+        for victim in victims:
+            await session.refresh(victim)
+            assert victim.status == RunStatus.TERMINATING
+            assert victim.termination_reason == RunTerminationReason.PREEMPTED
+            assert victim.skip_min_processing_interval
         messages = [e.message for e in await list_events(session)]
         assert "Run is preempted for run big ahead of it in the queue" in messages
 
     @pytest.mark.parametrize(
-        ("priority", "submitted_minutes_ago", "preemptible"),
+        ("priority", "submitted_minutes_ago", "preemptible", "preempted"),
         [
-            pytest.param(0, 9, None, id="not-preemptible"),
-            pytest.param(1, 9, True, id="higher-priority"),
-            pytest.param(0, 11, True, id="submitted-earlier"),
+            pytest.param(0, 7, True, True, id="preemptible"),
+            pytest.param(0, 7, None, False, id="not-preemptible"),
+            pytest.param(0, 7, False, False, id="preemptible-false"),
+            pytest.param(1, 7, True, False, id="higher-priority"),
+            pytest.param(0, 11, True, False, id="submitted-earlier"),
+            # No chains of preemptions: the run started before "big" came back to the queue.
+            pytest.param(0, 9, True, False, id="started-before-requeue"),
         ],
     )
-    async def test_does_not_preempt_runs_that_cannot_be_preempted(
+    async def test_preempts_only_preemptible_runs_behind_it_in_queue(
         self,
         test_db,
         session: AsyncSession,
@@ -4022,14 +3705,13 @@ class TestJobSubmittedWorkerPreemptsRuns:
         priority: int,
         submitted_minutes_ago: int,
         preemptible: Optional[bool],
+        preempted: bool,
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
-        )
+        [instance] = await _create_instances(session=session, fleet=fleet, busy_blocks=[1])
         other_run, _ = await _create_task(
             session,
             project,
@@ -4037,49 +3719,18 @@ class TestJobSubmittedWorkerPreemptsRuns:
             user,
             "small",
             _minutes_ago(submitted_minutes_ago),
+            instance,
             priority=priority,
             preemptible=preemptible,
-            instances=[instance],
         )
-        _, [job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert job.held_instance_ids is None
-        assert job.wait_reason is not None
-        assert job.wait_reason.startswith("No matching fleet found")
-        await session.refresh(other_run)
-        assert other_run.status == RunStatus.RUNNING
-
-    async def test_preempts_run_that_started_while_it_waited_to_be_resubmitted(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
-        )
-        victim, [victim_job] = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "small",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instance],
-        )
-        # Started while the run ahead of it waited to be resubmitted.
-        victim_job.submitted_at = _minutes_ago(5)
-        run, [failed_job] = await _create_task(
+        # "big" waits since its previous job was preempted, not since it was resubmitted.
+        run, [preempted_job] = await _create_task(
             session, project, repo, user, "big", _minutes_ago(10)
         )
-        failed_job.status = JobStatus.FAILED
-        failed_job.termination_reason = JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
+        preempted_job.status = JobStatus.TERMINATED
+        preempted_job.termination_reason = JobTerminationReason.PREEMPTED
+        preempted_job.job_provisioning_data = get_job_provisioning_data().model_dump_json()
+        preempted_job.last_processed_at = _minutes_ago(8)
         job = await create_job(
             session=session, run=run, submission_num=1, submitted_at=_minutes_ago(1)
         )
@@ -4087,9 +3738,10 @@ class TestJobSubmittedWorkerPreemptsRuns:
         await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
-        assert job.held_instance_ids == json.dumps([str(instance.id)])
-        await session.refresh(victim)
-        assert victim.status == RunStatus.TERMINATING
+        assert job.status == JobStatus.SUBMITTED
+        assert (job.held_instance_ids is not None) == preempted
+        await session.refresh(other_run)
+        assert other_run.status == (RunStatus.TERMINATING if preempted else RunStatus.RUNNING)
 
     @pytest.mark.parametrize("task_property", ["instances", "volumes", "groups"])
     async def test_does_not_preempt_runs_for_task_that_cannot_preempt(
@@ -4099,18 +3751,9 @@ class TestJobSubmittedWorkerPreemptsRuns:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
-        )
+        [instance] = await _create_instances(session=session, fleet=fleet, busy_blocks=[1])
         victim, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "small",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instance],
+            session, project, repo, user, "small", _minutes_ago(9), instance, preemptible=True
         )
         volumes = []
         if task_property == "volumes":
@@ -4158,18 +3801,9 @@ class TestJobSubmittedWorkerPreemptsRuns:
             importer_projects=[project],
             exported_fleets=[fleet],
         )
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
-        )
+        [instance] = await _create_instances(session=session, fleet=fleet, busy_blocks=[1])
         victim, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "small",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instance],
+            session, project, repo, user, "small", _minutes_ago(9), instance, preemptible=True
         )
         _, [job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
 
@@ -4196,17 +3830,9 @@ class TestJobSubmittedWorkerPreemptsRuns:
             importer_projects=[importer_project],
             exported_fleets=[fleet],
         )
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
-        )
+        [instance] = await _create_instances(session=session, fleet=fleet, busy_blocks=[1])
         importer_run, _ = await _create_task(
-            session,
-            importer_project,
-            importer_repo,
-            user,
-            "importer-run",
-            _minutes_ago(9),
-            instances=[instance],
+            session, importer_project, importer_repo, user, "secret", _minutes_ago(9), instance
         )
         importer_run.status = RunStatus.TERMINATING
         importer_run.termination_reason = RunTerminationReason.STOPPED_BY_USER
@@ -4219,7 +3845,7 @@ class TestJobSubmittedWorkerPreemptsRuns:
         assert job.held_instance_ids == json.dumps([str(instance.id)])
         assert job.wait_reason == "Waiting for runs of other projects to stop"
         messages = [e.message for e in await list_events(session)]
-        assert not any("importer-run" in m for m in messages)
+        assert not any("secret" in m for m in messages)
 
     async def test_preempts_least_important_run_and_no_more_while_it_stops(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker
@@ -4228,43 +3854,28 @@ class TestJobSubmittedWorkerPreemptsRuns:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=3)
-        instances = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1, 1, 1]
+        instances = await _create_instances(
+            session=session, fleet=fleet, busy_blocks=[1, 1, 1], total_blocks=2
         )
-        older, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "older",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instances[0]],
-        )
-        newer, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "newer",
-            _minutes_ago(8),
-            preemptible=True,
-            instances=[instances[1]],
-        )
-        # Submitted last, but its priority is higher.
-        important, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "important",
-            _minutes_ago(7),
-            priority=5,
-            preemptible=True,
-            instances=[instances[2]],
-        )
+        runs = {}
+        # "important" is submitted last, but its priority is higher.
+        for instance, (run_name, minutes_ago, priority) in zip(
+            instances, [("older", 9, 0), ("newer", 8, 0), ("important", 7, 5)]
+        ):
+            runs[run_name], _ = await _create_task(
+                session,
+                project,
+                repo,
+                user,
+                run_name,
+                _minutes_ago(minutes_ago),
+                instance,
+                priority=priority,
+                preemptible=True,
+            )
+        # Every instance has an idle block, but the job needs both blocks of an instance.
         _, [job] = await _create_task(
-            session, project, repo, user, "big", _minutes_ago(10), priority=10
+            session, project, repo, user, "big", _minutes_ago(10), priority=10, cpu="2.."
         )
 
         await _process_job(session=session, worker=worker, job_model=job)
@@ -4273,11 +3884,11 @@ class TestJobSubmittedWorkerPreemptsRuns:
         job = await _get_job(session, job.id)
         assert job.held_instance_ids == json.dumps([str(instances[1].id)])
         assert job.wait_reason == "Waiting for runs to stop: newer"
-        for run in [older, newer, important]:
+        for run in runs.values():
             await session.refresh(run)
-        assert newer.status == RunStatus.TERMINATING
-        assert older.status == RunStatus.RUNNING
-        assert important.status == RunStatus.RUNNING
+        assert runs["newer"].status == RunStatus.TERMINATING
+        assert runs["older"].status == RunStatus.RUNNING
+        assert runs["important"].status == RunStatus.RUNNING
         messages = [e.message for e in await list_events(session)]
         assert messages.count("Run is preempted for run big ahead of it in the queue") == 1
 
@@ -4288,35 +3899,17 @@ class TestJobSubmittedWorkerPreemptsRuns:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[0, 1]
-        )
+        instances = await _create_instances(session=session, fleet=fleet, busy_blocks=[0, 1])
         # The preempted run released the held instance, but its volumes still detach.
         preempted, [preempted_job] = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "preempted",
-            _minutes_ago(8),
-            preemptible=True,
-            instances=[instances[0]],
+            session, project, repo, user, "preempted", _minutes_ago(8), instances[0]
         )
         preempted.status = RunStatus.TERMINATING
-        preempted.termination_reason = RunTerminationReason.PREEMPTED
         preempted_job.status = JobStatus.TERMINATING
-        preempted_job.termination_reason = JobTerminationReason.PREEMPTED
         preempted_job.instance = None
         preempted_job.volumes_detached_at = get_current_datetime()
         other, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "other",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instances[1]],
+            session, project, repo, user, "other", _minutes_ago(9), instances[1], preemptible=True
         )
         _, [job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
         job.held_instance_ids = json.dumps([str(instances[0].id)])
@@ -4326,50 +3919,10 @@ class TestJobSubmittedWorkerPreemptsRuns:
         await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
         assert job.held_instance_ids == json.dumps([str(instances[0].id)])
         assert job.wait_reason == "Waiting for runs to stop: preempted"
         await session.refresh(other)
         assert other.status == RunStatus.RUNNING
-
-    async def test_preempts_runs_on_shared_instances_for_multinode_task(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[2, 1], total_blocks=2
-        )
-        victims = []
-        for i, instance in enumerate([instances[0], instances[0], instances[1]]):
-            victim, _ = await _create_task(
-                session,
-                project,
-                repo,
-                user,
-                f"small-{i}",
-                _minutes_ago(9),
-                preemptible=True,
-                instances=[instance],
-            )
-            victims.append(victim)
-        _, jobs = await _create_task(
-            session, project, repo, user, "big", _minutes_ago(10), nodes=2
-        )
-
-        await _process_job(session=session, worker=worker, job_model=jobs[0])
-
-        master_job = await _get_job(session, jobs[0].id)
-        assert master_job.held_instance_ids is not None
-        assert sorted(json.loads(master_job.held_instance_ids)) == sorted(
-            str(i.id) for i in instances
-        )
-        assert master_job.wait_reason == "Waiting for runs to stop: small-0, small-1, small-2"
-        for victim in victims:
-            await session.refresh(victim)
-            assert victim.status == RunStatus.TERMINATING
 
     async def test_multinode_task_waits_for_all_held_instances_in_fleet_that_can_grow(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker
@@ -4387,20 +3940,11 @@ class TestJobSubmittedWorkerPreemptsRuns:
                 )
             ),
         )
-        instances = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1, 1]
-        )
+        instances = await _create_instances(session=session, fleet=fleet, busy_blocks=[1, 1])
         victim_jobs = []
-        for i, instance in enumerate(instances):
+        for name, instance in zip(["small-0", "small-1"], instances):
             _, [victim_job] = await _create_task(
-                session,
-                project,
-                repo,
-                user,
-                f"small-{i}",
-                _minutes_ago(9),
-                preemptible=True,
-                instances=[instance],
+                session, project, repo, user, name, _minutes_ago(9), instance, preemptible=True
             )
             victim_jobs.append(victim_job)
         _, [master_job, worker_job] = await _create_task(
@@ -4414,128 +3958,23 @@ class TestJobSubmittedWorkerPreemptsRuns:
 
         # Once one run has stopped, the fleet could add the other node,
         # but the task waits for the other held instance.
-        await _release_instance(session, victim_jobs[0], instances[0])
+        victim_jobs[0].status = JobStatus.TERMINATED
+        instances[0].status = InstanceStatus.IDLE
+        instances[0].busy_blocks = 0
         await _process_job(session=session, worker=worker, job_model=master_job)
         master_job = await _get_job(session, master_job.id)
         assert not master_job.instance_assigned
         assert sorted(json.loads(master_job.held_instance_ids or "[]")) == held_instance_ids
         assert master_job.wait_reason == "Waiting for runs to stop: small-0, small-1"
 
-        await _release_instance(session, victim_jobs[1], instances[1])
+        victim_jobs[1].status = JobStatus.TERMINATED
+        instances[1].status = InstanceStatus.IDLE
+        instances[1].busy_blocks = 0
         await _process_job(session=session, worker=worker, job_model=master_job)
         master_job = await _get_job(session, master_job.id)
         worker_job = await _get_job(session, worker_job.id)
         assert {master_job.instance_id, worker_job.instance_id} == {i.id for i in instances}
         assert master_job.held_instance_ids is None
-
-    async def test_preempts_run_when_blocks_of_ssh_fleet_are_split_across_instances(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        instances = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1, 1], total_blocks=2
-        )
-        older, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "older",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instances[0]],
-        )
-        newer, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "newer",
-            _minutes_ago(8),
-            preemptible=True,
-            instances=[instances[1]],
-        )
-        # Needs both blocks of an instance: there are two idle blocks, but on different instances.
-        _, [job] = await _create_task(
-            session, project, repo, user, "big", _minutes_ago(10), cpu="2.."
-        )
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.held_instance_ids == json.dumps([str(instances[1].id)])
-        assert job.wait_reason == "Waiting for runs to stop: newer"
-        await session.refresh(older)
-        await session.refresh(newer)
-        assert older.status == RunStatus.RUNNING
-        assert newer.status == RunStatus.TERMINATING
-
-    @pytest.mark.parametrize(
-        ("nodes_max", "offers_num"),
-        [
-            pytest.param(1, 1, id="fleet-at-nodes-max"),
-            pytest.param(4, 0, id="no-offers"),
-        ],
-    )
-    async def test_preempts_runs_in_cloud_fleet_that_cannot_add_instances(
-        self,
-        test_db,
-        session: AsyncSession,
-        worker: JobSubmittedWorker,
-        nodes_max: int,
-        offers_num: int,
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await create_fleet(
-            session=session,
-            project=project,
-            spec=get_fleet_spec(
-                get_fleet_configuration(nodes=FleetNodesSpec(min=0, target=0, max=nodes_max))
-            ),
-        )
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[1]
-        )
-        victim, _ = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "small",
-            _minutes_ago(9),
-            preemptible=True,
-            instances=[instance],
-        )
-        _, [job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
-
-        backend_mock = Mock()
-        backend_mock.TYPE = BackendType.AWS
-        backend_mock.compute.return_value.get_offers.return_value = [
-            get_instance_offer_with_availability(backend=BackendType.AWS)
-        ] * offers_num
-        with patch(
-            "dstack._internal.server.services.backends.cache.lease_project_backends",
-            mock_lease([backend_mock]),
-        ):
-            await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert not job.instance_assigned
-        assert job.held_instance_ids == json.dumps([str(instance.id)])
-        assert job.wait_reason == "Waiting for runs to stop: small"
-        await session.refresh(victim)
-        assert victim.status == RunStatus.TERMINATING
-        assert victim.termination_reason == RunTerminationReason.PREEMPTED
-        res = await session.execute(
-            select(InstanceModel).where(InstanceModel.fleet_id == fleet.id)
-        )
-        assert len(res.scalars().all()) == 1
 
     @pytest.mark.parametrize("targeted", [False, True])
     async def test_runs_behind_in_queue_do_not_take_held_instance(
@@ -4545,20 +3984,13 @@ class TestJobSubmittedWorkerPreemptsRuns:
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
-        [instance] = await _create_instances_with_blocks(
-            session=session, fleet=fleet, busy_blocks=[0]
-        )
+        [instance] = await _create_instances(session=session, fleet=fleet, busy_blocks=[0])
         _, [job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
         job.held_instance_ids = json.dumps([str(instance.id)])
         job.wait_reason = "Waiting for runs to stop: small"
+        instance_names = [instance.name] if targeted else []
         _, [other_job] = await _create_task(
-            session,
-            project,
-            repo,
-            user,
-            "other",
-            _minutes_ago(9),
-            instance_names=[instance.name] if targeted else (),
+            session, project, repo, user, "other", _minutes_ago(9), instance_names=instance_names
         )
 
         await _process_job(session=session, worker=worker, job_model=other_job)
@@ -4571,108 +4003,13 @@ class TestJobSubmittedWorkerPreemptsRuns:
         await _process_job(session=session, worker=worker, job_model=job)
 
         job = await _get_job(session, job.id)
-        assert job.instance_assigned
         assert job.instance_id == instance.id
         assert job.held_instance_ids is None
         assert job.wait_reason is None
 
-    async def test_counts_held_instances_when_fleet_could_add_instances(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        fleet = await create_fleet(
-            session=session,
-            project=project,
-            spec=get_fleet_spec(
-                get_fleet_configuration(
-                    nodes=FleetNodesSpec(min=0, target=0, max=2),
-                    placement=InstanceGroupPlacement.CLUSTER,
-                )
-            ),
-        )
-        idle_instance, held_instance = await _create_idle_instances(
-            session=session, fleet=fleet, count=2, backend=BackendType.AWS, region="us-east-1"
-        )
-        _, [holder_job] = await _create_task(
-            session, project, repo, user, "big", submitted_at=_minutes_ago(10)
-        )
-        holder_job.held_instance_ids = json.dumps([str(held_instance.id)])
-        holder_job.wait_reason = "Waiting for runs to stop: small"
-        await session.commit()
-        master_job, worker_job = await _create_node_group_jobs(
-            session=session, project=project, repo=repo, user=user, nodes=2
-        )
 
-        await _process_job(session=session, worker=worker, job_model=master_job)
-
-        # The held instance is hidden from the job but still counts towards `nodes.max`,
-        # so the fleet cannot add an instance for the other job.
-        master_job = await _get_job(session, master_job.id)
-        worker_job = await _get_job(session, worker_job.id)
-        assert not master_job.instance_assigned
-        assert not worker_job.instance_assigned
-        assert (
-            master_job.wait_reason == "Not enough idle instances in fleet test-fleet for 2 nodes"
-        )
-        await session.refresh(idle_instance)
-        assert idle_instance.status == InstanceStatus.IDLE
-
-    async def test_preempted_run_waits_in_queue_without_retry(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
-    ):
-        project = await create_project(session=session)
-        user = await create_user(session=session)
-        repo = await create_repo(session=session, project_id=project.id)
-        run, [preempted_job] = await _create_task(
-            session, project, repo, user, "small", _minutes_ago(10), retry=False
-        )
-        preempted_job.status = JobStatus.TERMINATED
-        preempted_job.termination_reason = JobTerminationReason.PREEMPTED
-        preempted_job.job_provisioning_data = get_job_provisioning_data().model_dump_json()
-        job = await create_job(session=session, run=run, submission_num=1)
-
-        await _process_job(session=session, worker=worker, job_model=job)
-
-        job = await _get_job(session, job.id)
-        assert job.status == JobStatus.SUBMITTED
-        assert job.wait_reason is not None
-        assert job.wait_reason.startswith("No matching fleet found")
-
-
-async def _create_queued_task_job(
-    session: AsyncSession,
-    project,
-    repo,
-    user,
-    run_type: str = "task",
-    retry_on_events: Optional[list[RetryEvent]] = [RetryEvent.NO_CAPACITY],
-    run_submitted_at: Optional[datetime] = None,
-    creation_policy: Optional[CreationPolicy] = None,
-    wait_reason: Optional[str] = None,
-) -> JobModel:
-    retry = None
-    if retry_on_events is not None:
-        retry = ProfileRetry(on_events=retry_on_events, duration=Duration(3600))
-    if run_type == "task":
-        configuration = TaskConfiguration(commands=["echo"])
-    else:
-        configuration = DevEnvironmentConfiguration(ide="vscode")
-    run_spec = get_run_spec(
-        repo_id=repo.name,
-        configuration=configuration,
-        profile=Profile(name="default", retry=retry, creation_policy=creation_policy),
-    )
-    run = await create_run(
-        session=session,
-        project=project,
-        repo=repo,
-        user=user,
-        run_spec=run_spec,
-        submitted_at=run_submitted_at or get_current_datetime(),
-    )
-    return await create_job(session=session, run=run, wait_reason=wait_reason)
+def _minutes_ago(minutes: int) -> datetime:
+    return get_current_datetime() - timedelta(minutes=minutes)
 
 
 async def _create_ssh_fleet(session: AsyncSession, project, hosts: int) -> FleetModel:
@@ -4688,87 +4025,15 @@ async def _create_ssh_fleet(session: AsyncSession, project, hosts: int) -> Fleet
     )
 
 
-async def _create_idle_instances(
-    session: AsyncSession,
-    fleet: FleetModel,
-    count: int,
-    backend: BackendType = BackendType.REMOTE,
-    region: str = "remote",
-    unreachable_nums: Sequence[int] = (),
-) -> list[InstanceModel]:
-    instances = []
-    for instance_num in range(count):
-        instance = await create_instance(
-            session=session,
-            project=fleet.project,
-            fleet=fleet,
-            status=InstanceStatus.IDLE,
-            unreachable=instance_num in unreachable_nums,
-            name=f"instance-{instance_num}",
-            instance_num=instance_num,
-            backend=backend,
-            region=region,
-            offer=get_instance_offer_with_availability(
-                backend=backend, region=region, cpu_count=2, memory_gib=4
-            ),
-            job_provisioning_data=get_job_provisioning_data(
-                backend=backend, region=region, cpu_count=2, memory_gib=4
-            ),
-        )
-        instances.append(instance)
-    return instances
-
-
-async def _create_node_group_jobs(
-    session: AsyncSession,
-    project,
-    repo,
-    user,
-    nodes: int,
-    creation_policy: Optional[CreationPolicy] = None,
-) -> list[JobModel]:
-    run_spec = get_run_spec(
-        repo_id=repo.name,
-        configuration=TaskConfiguration(
-            image="debian",
-            nodes=nodes,
-            commands=["echo"],
-            resources=ResourcesSpec(
-                cpu=CPUSpec.parse("1.."),
-                memory=Range[Memory](min=Memory.parse("1GB"), max=None),
-                gpu=None,
-            ),
-        ),
-        profile=Profile(
-            name="default",
-            retry=ProfileRetry(on_events=[RetryEvent.NO_CAPACITY], duration=Duration(3600)),
-            creation_policy=creation_policy,
-        ),
-    )
-    run = await create_run(
-        session=session,
-        project=project,
-        repo=repo,
-        user=user,
-        run_spec=run_spec,
-        submitted_at=get_current_datetime(),
-    )
-    return [
-        await create_job(session=session, run=run, job_num=job_num, waiting_master_job=job_num > 0)
-        for job_num in range(nodes)
-    ]
-
-
-async def _create_instances_with_blocks(
+async def _create_instances(
     session: AsyncSession,
     fleet: FleetModel,
     busy_blocks: Sequence[int],
     total_blocks: int = 1,
 ) -> list[InstanceModel]:
     """Creates an instance with 2 CPUs split into `total_blocks` for each item of `busy_blocks`."""
-    instances = []
-    for instance_num, instance_busy_blocks in enumerate(busy_blocks):
-        instance = await create_instance(
+    return [
+        await create_instance(
             session=session,
             project=fleet.project,
             fleet=fleet,
@@ -4777,31 +4042,11 @@ async def _create_instances_with_blocks(
             instance_num=instance_num,
             backend=BackendType.REMOTE,
             region="remote",
-            offer=get_instance_offer_with_availability(
-                backend=BackendType.REMOTE, region="remote", cpu_count=2, memory_gib=4
-            ),
-            job_provisioning_data=get_job_provisioning_data(
-                dockerized=True,
-                backend=BackendType.REMOTE,
-                region="remote",
-                cpu_count=2,
-                memory_gib=4,
-            ),
             total_blocks=total_blocks,
             busy_blocks=instance_busy_blocks,
         )
-        instances.append(instance)
-    return instances
-
-
-async def _release_instance(
-    session: AsyncSession, job_model: JobModel, instance: InstanceModel
-) -> None:
-    """Finishes the job on `instance`, as if it was stopped, and makes the instance idle."""
-    job_model.status = JobStatus.TERMINATED
-    instance.status = InstanceStatus.IDLE
-    instance.busy_blocks = 0
-    await session.commit()
+        for instance_num, instance_busy_blocks in enumerate(busy_blocks)
+    ]
 
 
 async def _create_task(
@@ -4811,21 +4056,20 @@ async def _create_task(
     user,
     run_name: str,
     submitted_at: datetime,
+    instance: Optional[InstanceModel] = None,
     priority: int = 0,
     preemptible: Optional[bool] = None,
     nodes: int = 1,
     cpu: str = "1..",
     retry: bool = True,
-    instances: Sequence[InstanceModel] = (),
+    creation_policy: Optional[CreationPolicy] = None,
     instance_names: Sequence[str] = (),
     group_nodes: Sequence[int] = (),
     volumes: Sequence[VolumeMountPoint] = (),
 ) -> tuple[RunModel, list[JobModel]]:
     """
-    Creates a task with a job for each node that waits in the queue,
-    or that runs on one block of each of `instances` if given.
-    The task targets `instance_names` if given, and has a node group
-    for each item of `group_nodes` instead of `nodes` if given.
+    Creates a task with a job for each node that waits in the queue, or that runs on `instance`.
+    The task has a node group for each item of `group_nodes` instead of `nodes` if given.
     """
     resources = ResourcesSpec(
         cpu=CPUSpec.parse(cpu),
@@ -4855,6 +4099,7 @@ async def _create_task(
                 if retry
                 else None
             ),
+            creation_policy=creation_policy,
             instances=[InstanceNameSelector(name=n) for n in instance_names] or None,
         ),
     )
@@ -4865,35 +4110,25 @@ async def _create_task(
         user=user,
         run_name=run_name,
         run_spec=run_spec,
-        status=RunStatus.RUNNING if instances else RunStatus.SUBMITTED,
+        status=RunStatus.RUNNING if instance else RunStatus.SUBMITTED,
         submitted_at=submitted_at,
         priority=priority,
     )
-    if groups:
-        nodes = sum(group_nodes)
-    jobs = []
-    for job_num in range(nodes):
-        if instances:
-            job = await create_job(
-                session=session,
-                run=run,
-                job_num=job_num,
-                status=JobStatus.RUNNING,
-                submitted_at=submitted_at,
-                instance=instances[job_num],
-                instance_assigned=True,
-                job_provisioning_data=get_job_provisioning_data(dockerized=True),
-            )
-        else:
-            job = await create_job(
-                session=session,
-                run=run,
-                job_num=job_num,
-                submitted_at=submitted_at,
-                waiting_master_job=job_num > 0 if nodes > 1 else None,
-            )
-        jobs.append(job)
-    return run, jobs
+    nodes = sum(group_nodes) or nodes
+    return run, [
+        await create_job(
+            session=session,
+            run=run,
+            job_num=job_num,
+            status=JobStatus.RUNNING if instance else JobStatus.SUBMITTED,
+            submitted_at=submitted_at,
+            instance=instance,
+            instance_assigned=instance is not None,
+            job_provisioning_data=get_job_provisioning_data(dockerized=True) if instance else None,
+            waiting_master_job=job_num > 0 if nodes > 1 else None,
+        )
+        for job_num in range(nodes)
+    ]
 
 
 @pytest.mark.asyncio

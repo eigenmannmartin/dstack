@@ -1,13 +1,13 @@
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dstack._internal.core.models.runs import JobStatus
-from dstack._internal.server.models import JobModel, ProjectModel, RepoModel, UserModel
+from dstack._internal.server.models import JobModel
 from dstack._internal.server.services.runs.queue import (
     get_held_instance_ids,
     wake_jobs_waiting_for_capacity,
@@ -66,38 +66,6 @@ class TestWakeJobsWaitingForCapacity:
             *(f"low-{i}" for i in range(9)),
         }
 
-    async def test_orders_scheduled_runs_by_trigger_time(self, test_db, session: AsyncSession):
-        user = await create_user(session=session)
-        project = await create_project(session=session, owner=user)
-        repo = await create_repo(session=session, project_id=project.id)
-        now = get_current_datetime()
-        # A scheduled run created long ago enters the queue when it is triggered
-        runs = [("scheduled", now - timedelta(days=30), now - timedelta(minutes=1))]
-        runs += [(f"run-{i}", now - timedelta(minutes=20 - i), None) for i in range(10)]
-        job_names = {}
-        for run_name, submitted_at, next_triggered_at in runs:
-            run = await create_run(
-                session=session,
-                project=project,
-                repo=repo,
-                user=user,
-                run_name=run_name,
-                submitted_at=submitted_at,
-                next_triggered_at=next_triggered_at,
-            )
-            job = await create_job(session=session, run=run, wait_reason="Fleet is at capacity")
-            job_names[job.id] = run_name
-
-        await wake_jobs_waiting_for_capacity(session=session, project_id=project.id)
-        await session.commit()
-
-        res = await session.execute(
-            select(JobModel.id).where(JobModel.skip_min_processing_interval == True)
-        )
-        assert {job_names[job_id] for job_id in res.scalars().all()} == {
-            f"run-{i}" for i in range(10)
-        }
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
@@ -107,84 +75,47 @@ class TestGetHeldInstanceIds:
     ):
         user = await create_user(session=session)
         project = await create_project(session=session, owner=user)
-        repo = await create_repo(session=session, project_id=project.id)
         other_project = await create_project(session=session, name="other", owner=user)
-        other_repo = await create_repo(session=session, project_id=other_project.id)
         now = get_current_datetime()
-        run, held_by_run = await _create_holder(session, project, repo, user, "run", 10, now)
+        runs = {}
         held = {}
-        for run_name, priority, submitted_at, status, instance_assigned in [
-            ("higher-priority", 20, now + timedelta(minutes=1), JobStatus.SUBMITTED, False),
-            ("submitted-earlier", 10, now - timedelta(minutes=1), JobStatus.SUBMITTED, False),
-            ("submitted-later", 10, now + timedelta(minutes=1), JobStatus.SUBMITTED, False),
-            ("lower-priority", 0, now - timedelta(minutes=1), JobStatus.SUBMITTED, False),
-            ("assigned", 20, now, JobStatus.SUBMITTED, True),
-            ("stopping", 20, now, JobStatus.TERMINATING, False),
+        for run_name, run_project, priority, submitted_at, status in [
+            ("run", project, 10, now, JobStatus.SUBMITTED),
+            ("higher-priority", project, 20, now + timedelta(minutes=1), JobStatus.SUBMITTED),
+            ("submitted-earlier", project, 10, now - timedelta(minutes=1), JobStatus.SUBMITTED),
+            ("submitted-later", project, 10, now + timedelta(minutes=1), JobStatus.SUBMITTED),
+            ("lower-priority", project, 0, now - timedelta(minutes=1), JobStatus.SUBMITTED),
+            ("stopping", project, 20, now, JobStatus.TERMINATING),
+            ("other-project", other_project, 0, now, JobStatus.SUBMITTED),
         ]:
-            _, held[run_name] = await _create_holder(
-                session,
-                project,
-                repo,
-                user,
-                run_name,
-                priority,
-                submitted_at,
-                status=status,
-                instance_assigned=instance_assigned,
+            repo = await create_repo(
+                session=session, project_id=run_project.id, repo_name=run_name
             )
-        _, held["other-project"] = await _create_holder(
-            session, other_project, other_repo, user, "other-project", 0, now
-        )
+            runs[run_name] = await create_run(
+                session=session,
+                project=run_project,
+                repo=repo,
+                user=user,
+                run_name=run_name,
+                priority=priority,
+                submitted_at=submitted_at,
+            )
+            job = await create_job(session=session, run=runs[run_name], status=status)
+            held[run_name] = uuid.uuid4()
+            job.held_instance_ids = json.dumps([str(held[run_name])])
+        await session.commit()
 
         instance_ids = await get_held_instance_ids(
-            session=session, project_id=project.id, run_model=run
+            session=session, project_id=project.id, run_model=runs["run"]
         )
-
-        assert held_by_run not in instance_ids
-        assert sorted(instance_ids) == sorted(
-            held[n] for n in ["higher-priority", "submitted-earlier", "other-project"]
-        )
-
-    async def test_new_run_cannot_use_held_instances(self, test_db, session: AsyncSession):
-        user = await create_user(session=session)
-        project = await create_project(session=session, owner=user)
-        repo = await create_repo(session=session, project_id=project.id)
-        _, held = await _create_holder(
-            session, project, repo, user, "run", 0, get_current_datetime()
-        )
-
-        instance_ids = await get_held_instance_ids(
+        # A run that is not submitted yet cannot use any held instance.
+        new_run_instance_ids = await get_held_instance_ids(
             session=session, project_id=project.id, run_model=None
         )
 
-        assert instance_ids == [held]
-
-
-async def _create_holder(
-    session: AsyncSession,
-    project: ProjectModel,
-    repo: RepoModel,
-    user: UserModel,
-    run_name: str,
-    priority: int,
-    submitted_at: datetime,
-    status: JobStatus = JobStatus.SUBMITTED,
-    instance_assigned: bool = False,
-):
-    """Creates a run with a job that holds a new instance ID, and returns them."""
-    run = await create_run(
-        session=session,
-        project=project,
-        repo=repo,
-        user=user,
-        run_name=run_name,
-        priority=priority,
-        submitted_at=submitted_at,
-    )
-    job = await create_job(
-        session=session, run=run, status=status, instance_assigned=instance_assigned
-    )
-    instance_id = uuid.uuid4()
-    job.held_instance_ids = json.dumps([str(instance_id)])
-    await session.commit()
-    return run, instance_id
+        assert sorted(instance_ids) == sorted(
+            held[n] for n in ["higher-priority", "submitted-earlier", "other-project"]
+        )
+        assert sorted(new_run_instance_ids) == sorted(
+            v for n, v in held.items() if n != "stopping"
+        )

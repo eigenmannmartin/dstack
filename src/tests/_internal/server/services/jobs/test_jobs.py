@@ -232,30 +232,25 @@ class TestGetJobMountPointAttachedVolume:
 
 class TestGetJobStatusMessage:
     @pytest.mark.parametrize(
-        ("status", "termination_reason", "wait_reason", "expected"),
+        ("status", "termination_reason", "waited", "expected"),
         [
-            (JobStatus.SUBMITTED, None, "Fleet is at capacity", "waiting"),
-            (JobStatus.SUBMITTED, None, None, "submitted"),
+            (JobStatus.SUBMITTED, None, True, "waiting"),
             # Stopped while it waited in the queue.
-            (
-                JobStatus.TERMINATED,
-                JobTerminationReason.TERMINATED_BY_USER,
-                "Fleet is at capacity",
-                "stopped",
-            ),
-            (JobStatus.TERMINATED, JobTerminationReason.PREEMPTED, None, "preempted"),
-            (JobStatus.TERMINATED, JobTerminationReason.TERMINATED_BY_SERVER, None, "terminated"),
+            (JobStatus.TERMINATED, JobTerminationReason.TERMINATED_BY_USER, True, "stopped"),
+            (JobStatus.TERMINATED, JobTerminationReason.PREEMPTED, False, "preempted"),
         ],
     )
     def test_returns_status_message(
         self,
         status: JobStatus,
         termination_reason: Optional[JobTerminationReason],
-        wait_reason: Optional[str],
+        waited: bool,
         expected: str,
     ):
         job_model = JobModel(
-            status=status, termination_reason=termination_reason, wait_reason=wait_reason
+            status=status,
+            termination_reason=termination_reason,
+            wait_reason="Fleet is at capacity" if waited else None,
         )
 
         assert _get_job_status_message(job_model) == expected

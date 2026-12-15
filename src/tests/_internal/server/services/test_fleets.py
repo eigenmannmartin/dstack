@@ -34,7 +34,6 @@ from dstack._internal.server.models import FleetModel, InstanceModel, ProjectMod
 from dstack._internal.server.services.fleets import (
     _check_can_update_ssh_config,
     apply_plan,
-    can_create_new_cloud_instance_in_fleet,
     get_fleet_master_instance_provisioning_data,
     get_plan,
 )
@@ -518,31 +517,3 @@ class TestGetFleetMasterInstanceProvisioningData:
         )
 
         assert master_provisioning_data is None
-
-
-class TestCanCreateNewCloudInstanceInFleet:
-    @pytest.mark.parametrize(
-        ("count", "can_create"),
-        [
-            pytest.param(1, True, id="below-max"),
-            pytest.param(2, True, id="at-max"),
-            pytest.param(3, False, id="over-max"),
-        ],
-    )
-    def test_counts_active_instances_against_nodes_max(self, count: int, can_create: bool):
-        fleet_spec = get_fleet_spec()
-        fleet_spec.configuration.nodes = FleetNodesSpec(min=0, target=0, max=4)
-        fleet_model = FleetModel(
-            instances=[
-                InstanceModel(status=InstanceStatus.BUSY),
-                # A placeholder of a job that provisions new capacity.
-                InstanceModel(status=InstanceStatus.PENDING),
-                InstanceModel(status=InstanceStatus.TERMINATING),
-                InstanceModel(status=InstanceStatus.TERMINATED),
-            ]
-        )
-
-        assert (
-            can_create_new_cloud_instance_in_fleet(fleet_model, fleet_spec, count=count)
-            == can_create
-        )

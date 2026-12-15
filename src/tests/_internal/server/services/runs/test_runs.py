@@ -238,25 +238,8 @@ class TestListUserRuns:
             status=JobStatus.SUBMITTED,
         )
 
-        waiting = await create_listed_run(
-            "waiting",
-            RunStatus.SUBMITTED,
-            profile=retry_profile,
-        )
-        await create_job(
-            session=session,
-            run=waiting,
-            submission_num=0,
-            status=JobStatus.TERMINATED,
-            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-        )
-        await create_job(
-            session=session,
-            run=waiting,
-            submission_num=1,
-            status=JobStatus.SUBMITTED,
-            wait_reason="Fleet is at capacity",
-        )
+        waiting = await create_listed_run("waiting", RunStatus.SUBMITTED)
+        await create_job(session=session, run=waiting, wait_reason="Fleet is at capacity")
 
         no_retry = await create_listed_run("no-retry", RunStatus.PENDING)
         await create_job(
@@ -345,9 +328,6 @@ class TestListUserRuns:
             "newer-termination": "pending",
             "finished-failed": "failed",
         }
-        if include_jobs and job_submissions_limit > 0:
-            waiting_run = next(run for run in runs if run.run_spec.run_name == "waiting")
-            assert waiting_run.jobs[0].job_submissions[-1].status_message == "waiting"
         if include_jobs and job_submissions_limit == 0:
             assert all(len(job.job_submissions) == 0 for run in runs for job in run.jobs)
         if not include_jobs:

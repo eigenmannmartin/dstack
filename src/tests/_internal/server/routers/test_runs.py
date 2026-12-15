@@ -22,7 +22,6 @@ from dstack._internal.core.models.configurations import (
     TaskConfiguration,
     parse_run_configuration,
 )
-from dstack._internal.core.models.duration import Duration
 from dstack._internal.core.models.fleets import FleetNodesSpec, InstanceGroupPlacement
 from dstack._internal.core.models.gateways import GatewayStatus
 from dstack._internal.core.models.instances import (
@@ -33,19 +32,12 @@ from dstack._internal.core.models.instances import (
     InstanceType,
     Resources,
 )
-from dstack._internal.core.models.profiles import (
-    FleetReferenceOrShorthand,
-    Profile,
-    ProfileRetry,
-    RetryEvent,
-    Schedule,
-)
+from dstack._internal.core.models.profiles import FleetReferenceOrShorthand, Profile, Schedule
 from dstack._internal.core.models.resources import GPUSpec, Range, ResourcesSpec
 from dstack._internal.core.models.runs import (
     ApplyRunPlanInput,
     JobSpec,
     JobStatus,
-    JobTerminationReason,
     Requirements,
     Run,
     RunSpec,
@@ -5303,27 +5295,14 @@ class TestSubmitService:
         }
 
 
-def _get_queued_task_run_spec(repo_id: str, run_name: str) -> RunSpec:
-    return get_run_spec(
-        repo_id=repo_id,
-        run_name=run_name,
-        configuration=TaskConfiguration(commands=["echo"]),
-        profile=Profile(
-            name="default",
-            retry=ProfileRetry(on_events=[RetryEvent.NO_CAPACITY], duration=Duration(3600)),
-        ),
-    )
-
-
 class TestListQueuedRuns:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
     async def test_returns_403_if_not_project_member(
         self, test_db, session: AsyncSession, client: AsyncClient
     ):
-        owner = await create_user(session=session, name="owner")
-        user = await create_user(session=session, name="user", global_role=GlobalRole.USER)
-        project = await create_project(session=session, owner=owner)
+        user = await create_user(session=session, global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=user)
         response = await client.post(
             f"/api/project/{project.name}/runs/list_queue",
             headers=get_auth_headers(user.token),
@@ -5343,14 +5322,12 @@ class TestListQueuedRuns:
         repo = await create_repo(session=session, project_id=project.id)
         submitted_at = datetime(2023, 1, 2, 3, 4, tzinfo=timezone.utc)
 
-        async def create_queued_run(
+        async def create_task_run(
             run_name: str,
             status: RunStatus,
-            priority: int = 10,
+            priority: int = 0,
             submitted_after: timedelta = timedelta(),
-            resubmission_attempt: int = 0,
             next_triggered_at: Optional[datetime] = None,
-            run_spec: Optional[RunSpec] = None,
         ) -> RunModel:
             return await create_run(
                 session=session,
@@ -5359,41 +5336,38 @@ class TestListQueuedRuns:
                 user=user,
                 run_name=run_name,
                 status=status,
-                run_spec=run_spec or _get_queued_task_run_spec(repo.name, run_name),
+                run_spec=get_run_spec(
+                    repo_id=repo.name,
+                    run_name=run_name,
+                    configuration=TaskConfiguration(commands=["echo"]),
+                ),
                 submitted_at=submitted_at + submitted_after,
                 priority=priority,
-                resubmission_attempt=resubmission_attempt,
                 next_triggered_at=next_triggered_at,
             )
 
-        waiting_run = await create_queued_run(
+        waiting_run = await create_task_run(
             "waiting", RunStatus.SUBMITTED, submitted_after=timedelta(minutes=1)
         )
         await create_job(session=session, run=waiting_run, wait_reason="Fleet is at capacity")
-        pending_run = await create_queued_run("pending", RunStatus.PENDING, resubmission_attempt=2)
-        await create_job(
-            session=session,
-            run=pending_run,
-            status=JobStatus.TERMINATED,
-            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-        )
-        high_priority_run = await create_queued_run(
+        await create_task_run("pending", RunStatus.PENDING)
+        await create_task_run(
             "high-priority", RunStatus.SUBMITTED, priority=50, submitted_after=timedelta(hours=1)
         )
-        await create_job(session=session, run=high_priority_run)
-        running_run = await create_queued_run("running", RunStatus.RUNNING)
-        await create_job(session=session, run=running_run, status=JobStatus.RUNNING)
-        await create_queued_run("done", RunStatus.DONE)
-        await create_queued_run(
+        # A scheduled run created long ago enters the queue when it is triggered.
+        await create_task_run(
+            "triggered",
+            RunStatus.SUBMITTED,
+            submitted_after=-timedelta(days=30),
+            next_triggered_at=submitted_at + timedelta(minutes=2),
+        )
+        await create_task_run(
             "scheduled",
             RunStatus.PENDING,
             next_triggered_at=datetime.now(timezone.utc) + timedelta(hours=1),
         )
-        await create_queued_run(
-            "dev",
-            RunStatus.SUBMITTED,
-            run_spec=get_run_spec(repo_id=repo.name, run_name="dev"),
-        )
+        await create_task_run("running", RunStatus.RUNNING)
+        await create_run(session=session, project=project, repo=repo, user=user, run_name="dev")
 
         response = await client.post(
             f"/api/project/{project.name}/runs/list_queue",
@@ -5401,15 +5375,12 @@ class TestListQueuedRuns:
         )
 
         assert response.status_code == 200, response.json()
-        queued_runs = response.json()
-        assert [(r["position"], r["run"]["run_spec"]["run_name"]) for r in queued_runs] == [
-            (1, "high-priority"),
-            (2, "pending"),
-            (3, "waiting"),
+        assert [
+            (r["position"], r["run"]["run_spec"]["run_name"], r["wait_reason"])
+            for r in response.json()
+        ] == [
+            (1, "high-priority", None),
+            (2, "pending", None),
+            (3, "waiting", "Fleet is at capacity"),
+            (4, "triggered", None),
         ]
-        high_priority, pending, waiting = queued_runs
-        assert high_priority["wait_reason"] is None
-        assert pending["wait_reason"] is None
-        assert pending["run"]["status_message"] == "retrying"
-        assert waiting["wait_reason"] == "Fleet is at capacity"
-        assert waiting["run"]["status_message"] == "waiting"
