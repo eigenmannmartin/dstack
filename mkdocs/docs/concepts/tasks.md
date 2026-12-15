@@ -347,77 +347,44 @@ it does not block other runs with lower priority from scheduling.
 
 #### Queue
 
-The tasks of a project wait to start in the project's queue: in the order of their `priority`,
-then of their submission time, or the time a scheduled task was last triggered. A task that cannot
-start yet does not block the tasks after it from starting if there is capacity for them. To see the
-queue, open the `Queue` page under `Runs` in the UI.
-To move a waiting task, change its `priority` and run `dstack apply` again.
+If the task's `retry` includes `no-capacity`, the task waits in the project's queue instead of failing
+when none of its fleets has an idle instance for it and none can add one, e.g. an SSH fleet or a fleet
+at its `nodes` maximum. While it waits, the run shows the `waiting` status, and it fails if the retry
+`duration` passes. If a fleet can add instances but provisioning them fails, the task is retried according
+to its `retry` policy and the run shows the `retrying` status.
 
-If the task's `retry` includes `no-capacity`, the task waits in the queue while none of its fleets has
-an idle instance for it and none can add one, e.g. an SSH fleet or a fleet at its `nodes` maximum.
-It is tried again when a job of the project releases an instance, and otherwise every 30 seconds,
-until the retry `duration` passes. The run shows the `waiting` status meanwhile.
-If a fleet can add an instance but the backends have no capacity for it, the task fails to start and is
-resubmitted according to its `retry` policy, and the run shows the `retrying` status.
-Without `retry` on `no-capacity`, the task fails if there is no capacity when its turn comes.
+The queue is ordered by `priority`, then by submission time or, for a scheduled task, the time it was last
+triggered. A task that cannot start does not block the tasks behind it if there is capacity for them.
+To move a waiting task, change its `priority` and run `dstack apply` again. The `Queue` page in the UI
+shows the queue of each project.
 
-??? info "Multi-node tasks"
-    A multi-node task takes idle instances for all of its nodes at once. If there are not enough idle
-    instances and the fleet cannot add the missing ones, the task waits in the queue without holding any.
-    If the fleet can add them, the nodes take instances one by one and the missing ones are provisioned.
-    If that fails, the run fails to start and is resubmitted according to its `retry` policy.
-
-    Tasks with network volumes or `instances` take instances one by one, and only the first node waits
-    in the queue. With node `groups`, each group takes its instances at once, after the previous group
-    is provisioned. Only the first group waits in the queue: a later group that does not fit fails to start.
-
-The number of waiting tasks and how long they wait are also exported as [Prometheus metrics](metrics.md#queue).
+A multi-node task takes idle instances for all of its nodes at once. If there are not enough and its fleet
+cannot add the missing ones, it waits without holding any; otherwise, the missing ones are provisioned.
+With node `groups`, each group takes its instances at once, and with network volumes or `instances`,
+the nodes take instances one by one. In both cases, only the first group or node waits, and the
+others fail to start if there is no capacity for them.
 
 #### Preemption
 
-If a task is marked as `preemptible`, tasks ahead of it in the queue can stop it to take its instances.
-This lets small tasks use idle instances while a larger task waits for enough of them, e.g. a multi-node
-task that needs every instance of a cluster.
+Set [`preemptible`](../reference/dstack.yml/task.md#preemptible) to `true` to let waiting tasks ahead in the
+queue stop the task and take its instances, e.g. so that small tasks can use idle instances while a multi-node
+task waits for enough of them.
 
-<div editor-title=".dstack.yml">
-
-```yaml
-type: task
-name: small-experiment
-
-commands:
-  - python train.py
-
-preemptible: true
-
-retry:
-  on_events: [no-capacity]
-  duration: 1d
-```
-
-</div>
-
-A task that waits in the queue preempts `preemptible` tasks of the same project that are behind it:
-tasks with a lower `priority`, or with the same `priority` that were submitted after it.
-It preempts as few tasks as it needs, the least important first: the lowest `priority`, then the
-latest submitted. While they stop, the task holds their instances, so the tasks behind it in the
-queue cannot take them.
-
-A preempted task goes back to the queue and keeps its place there. It waits until it can start again,
-whatever its `retry` policy. Preempted runs are counted by the
-[`dstack_preempted_runs_total`](metrics.md#queue) metric.
+A waiting task preempts `preemptible` tasks of the same project that have a lower `priority`, or the same
+`priority` and a later submission. It preempts as few tasks as it needs, the lowest `priority` and the latest
+submitted first, and holds their instances while they stop, so that the tasks behind it cannot take them.
+A preempted task goes back to the queue, keeps its place, and waits there whatever its `retry` policy.
 
 ??? info "Limitations"
-    - A task only preempts other tasks if it can wait in the queue: its `retry` must include `no-capacity`,
-      or it must be back in the queue after it was preempted.
-    - A task only preempts tasks on existing instances. If a fleet can add the instances it needs
-      and its backends have offers for them, the task provisions new instances instead.
-    - A task does not preempt tasks on fleets imported from other projects.
-    - Tasks with network volumes, `instances` or node `groups` do not preempt other tasks.
-    - A task that is back in the queue, e.g. after it was preempted, only preempts tasks with a lower
-      `priority`, or with the same `priority` if they were submitted after it came back. This way,
-      a preemption only causes further preemptions of tasks with a lower `priority`.
+    - A task only preempts other tasks if its fleets cannot add the instances it needs
+      or have no offers for them.
+    - Tasks with node `groups`, network volumes, or `instances` do not preempt other tasks.
+    - Tasks on fleets imported from other projects are not preempted.
+    - A task that ran before and is back in the queue, e.g. after it was preempted, only preempts tasks
+      with a lower `priority` or submitted after it came back.
     - `preemptible` is not related to spot instances.
+
+The queue length, wait times, and preemptions are exported as [Prometheus metrics](metrics.md#queue).
 
 ## Ports
 

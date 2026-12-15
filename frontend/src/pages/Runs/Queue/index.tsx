@@ -1,31 +1,30 @@
 import React, { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { formatDuration, intervalToDuration } from 'date-fns';
 
-import { Box, Button, Header, SelectCSD, SpaceBetween, Table } from 'components';
+import { Button, Header, ListEmptyMessage, SelectCSD, Table } from 'components';
 
-import { useBreadcrumbs, useCollection } from 'hooks';
+import { useBreadcrumbs } from 'hooks';
 import { useProjectFilter } from 'hooks/useProjectFilter';
 import { ROUTES } from 'routes';
 import { useGetQueueQuery } from 'services/run';
 
-import { useStopRuns } from '../List/hooks';
-import { useColumnsDefinitions } from './hooks';
+import { useColumnsDefinitions } from '../List/hooks';
 
 import styles from './styles.module.scss';
 
-const QUEUE_POLLING_INTERVAL_MS = 10000;
+const RUN_COLUMN_IDS = ['run_name', 'hub_user_name', 'priority', 'submitted_at', 'status'];
 
 export const RunQueue: React.FC = () => {
     const { t } = useTranslation();
+    const { columns: runColumns } = useColumnsDefinitions();
+    const { projectOptions, selectedProject, setSelectedProject } = useProjectFilter({ localStorePrefix: 'runs-queue' });
+    const projectName = selectedProject?.value ?? '';
 
     useBreadcrumbs([
         { text: t('projects.runs'), href: ROUTES.RUNS.LIST },
         { text: t('runs.queue.title'), href: ROUTES.RUNS.QUEUE },
     ]);
-
-    const { projectOptions, selectedProject, setSelectedProject, isLoadingProjectOptions } = useProjectFilter({
-        localStorePrefix: 'runs-queue',
-    });
 
     useEffect(() => {
         if (!selectedProject && projectOptions.length) {
@@ -33,66 +32,52 @@ export const RunQueue: React.FC = () => {
         }
     }, [selectedProject, projectOptions]);
 
-    const projectName = selectedProject?.value ?? '';
-
     // `currentData` is cleared when the project changes, unlike `data`, which keeps the previous project's queue.
     const { currentData, isFetching, refetch } = useGetQueueQuery(
         { project_name: projectName },
-        { skip: !projectName, pollingInterval: QUEUE_POLLING_INTERVAL_MS },
+        { skip: !projectName, pollingInterval: 10000 },
     );
-    const { stopRuns, isStopping } = useStopRuns();
-    const { columns } = useColumnsDefinitions();
 
-    const queue = (projectName && currentData) || [];
-
-    const { items, actions, collectionProps } = useCollection(queue, {
-        filtering: {
-            empty: (
-                <Box textAlign="center" color="inherit">
-                    <b>{t(projectName ? 'runs.queue.empty_message_title' : 'runs.queue.select_project_title')}</b>
-                    <Box variant="p" color="inherit">
-                        {t(projectName ? 'runs.queue.empty_message_text' : 'runs.queue.select_project_text')}
-                    </Box>
-                </Box>
-            ),
+    const columns = [
+        { id: 'position', header: '#', cell: (item: IQueuedRun) => item.position },
+        ...RUN_COLUMN_IDS.flatMap((id) => runColumns.filter((column) => column.id === id)).map((column) => ({
+            ...column,
+            cell: (item: IQueuedRun) => column.cell(item.run),
+        })),
+        {
+            id: 'retry',
+            header: t('runs.queue.retry'),
+            cell: ({ run }: IQueuedRun) => {
+                const retry = run.jobs[0]?.job_spec.retry;
+                const duration = retry && formatDuration(intervalToDuration({ start: 0, end: retry.duration * 1000 }));
+                return retry ? `${retry.on_events.join(', ')} for ${duration}` : '-';
+            },
         },
-        selection: { trackBy: (item) => item.run.id },
-    });
-
-    const selectedRuns = (collectionProps.selectedItems ?? []).map((item) => item.run);
-
-    const stopClickHandle = () => {
-        stopRuns(selectedRuns).then(() => actions.setSelectedItems([]));
-    };
+        { id: 'wait_reason', header: t('runs.queue.wait_reason'), cell: (item: IQueuedRun) => item.wait_reason ?? '-' },
+    ];
 
     return (
         <Table
-            {...collectionProps}
             variant="full-page"
             columnDefinitions={columns}
-            items={items}
-            loading={Boolean(projectName) && !currentData && isFetching}
+            items={currentData ?? []}
+            loading={!currentData && isFetching}
             loadingText={t('common.loading')}
-            selectionType="multi"
             stickyHeader={true}
+            empty={
+                <ListEmptyMessage title={t('runs.queue.empty_message_title')} message={t('runs.queue.empty_message_text')} />
+            }
             header={
                 <Header
                     variant="awsui-h1-sticky"
-                    counter={projectName && currentData ? `(${currentData.length})` : undefined}
                     description={t('runs.queue.description')}
                     actions={
-                        <SpaceBetween size="xs" direction="horizontal">
-                            <Button formAction="none" onClick={stopClickHandle} disabled={!selectedRuns.length || isStopping}>
-                                {t('common.stop')}
-                            </Button>
-
-                            <Button
-                                iconName="refresh"
-                                disabled={!projectName || isFetching}
-                                ariaLabel={t('common.refresh')}
-                                onClick={refetch}
-                            />
-                        </SpaceBetween>
+                        <Button
+                            iconName="refresh"
+                            disabled={!projectName || isFetching}
+                            ariaLabel={t('common.refresh')}
+                            onClick={refetch}
+                        />
                     }
                 >
                     {t('runs.queue.title')}
@@ -103,16 +88,9 @@ export const RunQueue: React.FC = () => {
                     <SelectCSD
                         selectedOption={selectedProject}
                         options={projectOptions}
-                        onChange={({ detail }) => {
-                            actions.setSelectedItems([]);
-                            setSelectedProject(detail.selectedOption);
-                        }}
-                        placeholder={t('runs.queue.select_project_placeholder')}
-                        statusType={isLoadingProjectOptions ? 'loading' : undefined}
-                        loadingText={t('common.loading')}
-                        empty={t('runs.queue.no_projects')}
+                        onChange={({ detail }) => setSelectedProject(detail.selectedOption)}
+                        placeholder={t('runs.queue.select_project')}
                         filteringType="auto"
-                        ariaLabel={t('runs.queue.select_project_placeholder')}
                     />
                 </div>
             }

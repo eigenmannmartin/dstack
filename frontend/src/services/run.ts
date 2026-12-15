@@ -132,15 +132,11 @@ export const runApi = createApi({
             },
         }),
 
-        getQueue: builder.query<IQueuedRun[], TQueueRequestParams>({
+        getQueue: builder.query<IQueuedRun[], { project_name: string }>({
             query: ({ project_name }) => ({
                 url: API.PROJECTS.RUNS_LIST_QUEUE(project_name),
                 method: 'POST',
             }),
-
-            // Stopping a run invalidates its tag, so the queue is refetched
-            providesTags: (result) =>
-                result ? result.map(({ run }) => ({ type: 'Runs' as const, id: run.run_spec.run_name })) : [],
         }),
 
         getModels: builder.query<IModelExtended[], TModelsRequestParams>({

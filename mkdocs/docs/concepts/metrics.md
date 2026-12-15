@@ -51,7 +51,7 @@ To enable exporting metrics to Prometheus, set the
 `DSTACK_ENABLE_PROMETHEUS_METRICS` environment variable and configure Prometheus to scrape metrics from
 `<dstack server URL>/metrics`.
 
-In addition to the essential metrics available via the CLI and UI, `dstack` exports additional metrics to Prometheus, including data on fleets, runs, jobs, the task queue, and DCGM metrics.
+In addition to the essential metrics available via the CLI and UI, `dstack` exports additional metrics to Prometheus, including data on fleets, runs, jobs, and DCGM metrics.
 
 ??? info "NVIDIA DCGM"
     NVIDIA DCGM metrics are automatically collected for `aws`, `azure`, `gcp`, and `oci` backends,
@@ -196,16 +196,15 @@ telemetry, and more.
 
 ### Queue
 
-Queue metrics describe the tasks in the [queue](../concepts/tasks.md#queue) of each project: the tasks shown on the
-`Queue` page, which wait to start or to be resubmitted.
+Queue metrics describe the tasks in the [queue](../concepts/tasks.md#queue) of each project.
 
 === "Metrics"
 
-    | Name                            | Type    | Description                                                                                         | Examples     |
-    |---------------------------------|---------|-----------------------------------------------------------------------------------------------------|--------------|
-    | `dstack_queue_runs`             | *gauge* | Number of task runs in the project queue. Reported as `0.0` for every project with an empty queue   | `3.0`, `0.0` |
-    | `dstack_queue_run_wait_seconds` | *gauge* | Seconds since the queued run was submitted or, for a scheduled run, last triggered                  | `734.5`      |
-    | `dstack_preempted_runs_total`   | *counter* | Number of runs [preempted](../concepts/tasks.md#preemption) for runs ahead of them in the queue, counted by each server replica since it started | `2.0` |
+    | Name                            | Type      | Description                                                                                     | Examples     |
+    |---------------------------------|-----------|-------------------------------------------------------------------------------------------------|--------------|
+    | `dstack_queue_runs`             | *gauge*   | Number of tasks in the project queue                                                            | `3.0`, `0.0` |
+    | `dstack_queue_run_wait_seconds` | *gauge*   | Seconds since the task was submitted or, if scheduled, last triggered                           | `734.5`      |
+    | `dstack_preempted_runs_total`   | *counter* | Number of preempted runs per server replica, with only the labels `project_name` and `run_type` | `2.0`        |
 
 === "Labels"
 
@@ -215,11 +214,8 @@ Queue metrics describe the tasks in the [queue](../concepts/tasks.md#queue) of e
     | `dstack_user_name`[^2] | *string* | User name    | `alice`                                |
     | `dstack_run_name`[^2]  | *string* | Run name     | `trl-sft`                              |
     | `dstack_run_id`[^2]    | *string* | Run ID       | `51e837bf-fae9-4a37-ac9c-85c005606c22` |
-    | `project_name`[^3]     | *string* | Project name | `main`                                 |
-    | `run_type`[^3]         | *string* | Run configuration type | `task`                       |
 
     [^2]: For `dstack_queue_run_wait_seconds` only.
-    [^3]: For `dstack_preempted_runs_total`, instead of the labels above.
 
 ### Server health metrics
 

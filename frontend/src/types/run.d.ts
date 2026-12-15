@@ -391,10 +391,6 @@ declare interface IQueuedRun {
     wait_reason?: string | null;
 }
 
-declare type TQueueRequestParams = {
-    project_name: IProject['project_name'];
-};
-
 declare interface IMetricsItem {
     name: string;
     timestamps: string[];
