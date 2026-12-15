@@ -1,26 +1,4 @@
-"""
-Preemption in the task queue: a task that waits in the queue stops preemptible tasks behind it
-to take their instances. It follows Kubernetes scheduler preemption and the
-`LowerOrNewerEqualPriority` policy of Kueue:
-
-1. When the master job of a waiting task finds no capacity, `plan_preemption` looks for instances
-   in the task's fleets that fit all of its nodes once some runs stop. It picks runs from the
-   least important (the lowest priority, then the latest submitted) until enough instances fit,
-   then spares the most important of the picked runs if the rest is still enough.
-2. The job holds the instances (`JobModel.held_instance_ids`), so that runs behind it in the queue
-   cannot take them, and `preempt_runs` stops the picked runs as a user stop would,
-   with the termination reason `preempted`.
-3. `RunPipeline` stops the jobs of the preempted runs gracefully and puts the runs back to
-   the queue. The runs keep their submission time, so they keep their places in the queue.
-4. The waiting job takes the held instances once they are free. Until then, the blocks of jobs
-   that stop count as free, so the job preempts no more runs while the held instances still fit it.
-
-A run can be preempted for the waiting run if it is a task of the same project with
-`preemptible: true`, it is behind the waiting run in the queue, and it has a lower priority or
-its current submission is newer than the time the waiting run started waiting. The last condition
-limits chains: a preempted run that goes back to the queue cannot preempt the runs of the same
-priority submitted before it came back, only runs of a lower priority.
-"""
+"""Preemption in the task queue, see "Preemption" in `contributing/RUNS-AND-JOBS.md`."""
 
 import uuid
 from dataclasses import dataclass, field
@@ -29,7 +7,7 @@ from typing import Optional
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import load_only, raiseload
 
 from dstack._internal.core.models.configurations import TaskConfiguration
 from dstack._internal.core.models.fleets import InstanceGroupPlacement
@@ -60,7 +38,7 @@ from dstack._internal.server.services.runs.plan import (
     get_run_candidate_fleet_models_filters,
     select_run_candidate_fleet_models_with_filters,
 )
-from dstack._internal.server.services.runs.queue import get_queue_key, is_queued_run_spec
+from dstack._internal.server.services.runs.queue import get_queue_key
 from dstack._internal.server.services.runs.retry import get_last_provisioned_job_model
 
 _PREEMPTIBLE_RUN_STATUSES = [RunStatus.SUBMITTED, RunStatus.PROVISIONING, RunStatus.RUNNING]
@@ -73,19 +51,12 @@ class PreemptionPlan:
     run_ids_to_preempt: list[uuid.UUID]
     run_names_to_preempt: list[str]
     run_names_to_wait_for: list[str]
-    """
-    The runs of the project that have to stop on the held instances:
-    the runs to preempt and stopping runs.
-    """
+    """The project's runs to preempt and its stopping runs on the held instances."""
     waits_for_runs_of_other_projects: bool
-    """Whether stopping runs of other projects, e.g. importers of the fleet, have to stop too."""
 
     @property
     def wait_reason(self) -> Optional[str]:
-        """
-        Why the job waits. Names only the runs of its own project, since the names of other
-        projects' runs on shared instances are not shown to its members.
-        """
+        """Names only runs of the job's project, since other projects' runs are hidden from it."""
         if len(self.run_names_to_wait_for) == 0:
             if self.waits_for_runs_of_other_projects:
                 return "Waiting for runs of other projects to stop"
@@ -105,10 +76,8 @@ async def plan_preemption(
     nodes: int,
 ) -> Optional[PreemptionPlan]:
     """
-    Returns the instances to hold and the runs to preempt so that `nodes` jobs like `job` fit,
-    one on each instance, or `None` if preempting runs cannot make them fit.
-    Only plans with existing instances of the run's candidate fleets of its own project.
-    Makes no changes.
+    Returns the instances to hold and the runs to preempt so that `nodes` jobs like `job` fit, or
+    `None`. Only uses existing instances in the run's candidate fleets of its own project.
     """
     fleet_filters, instance_filters = await get_run_candidate_fleet_models_filters(
         session=session,
@@ -145,20 +114,38 @@ async def plan_preemption(
     if len(instance_offers_by_fleet) == 0:
         return None
 
-    job_models = await _load_instance_job_models(
-        session=session,
-        instance_ids=[i.id for offers in instance_offers_by_fleet for i, _ in offers],
+    res = await session.execute(
+        select(JobModel, RunModel)
+        .join(RunModel, RunModel.id == JobModel.run_id)
+        .where(
+            JobModel.instance_id.in_(
+                [i.id for offers in instance_offers_by_fleet for i, _ in offers]
+            ),
+            RunModel.id != run_model.id,
+        )
+        .options(
+            load_only(
+                JobModel.run_id,
+                JobModel.status,
+                JobModel.submitted_at,
+                JobModel.instance_id,
+                JobModel.job_runtime_data,
+            ),
+            load_only(
+                RunModel.run_name,
+                RunModel.project_id,
+                RunModel.status,
+                RunModel.priority,
+                RunModel.submitted_at,
+                RunModel.next_triggered_at,
+                RunModel.run_spec,
+            ),
+            raiseload(RunModel.jobs),
+        )
     )
-    run_models_by_id = await _load_run_models_by_id(
-        session=session,
-        run_ids={j.run_id for j in job_models if j.run_id != run_model.id},
-    )
-    preemptor_queue_key = get_queue_key(
-        run_id=run_model.id,
-        priority=run_model.priority,
-        submitted_at=run_model.submitted_at,
-        next_triggered_at=run_model.next_triggered_at,
-    )
+    rows = res.all()
+    job_models = [j for j, _ in rows]
+    run_models_by_id = {r.id: r for _, r in rows}
     preemptor_waiting_since = await _get_waiting_since(
         session=session, run_model=run_model, job=job
     )
@@ -168,9 +155,7 @@ async def plan_preemption(
         if _can_preempt_run(
             run_model=other_run_model,
             submitted_at=submitted_at,
-            project_id=project.id,
-            preemptor_queue_key=preemptor_queue_key,
-            preemptor_priority=run_model.priority,
+            preemptor=run_model,
             preemptor_waiting_since=preemptor_waiting_since,
         ):
             candidates_by_run_id[run_id] = _Candidate(
@@ -192,13 +177,7 @@ async def plan_preemption(
             for instance, offer in instance_offers
         ]
         plan = _plan_preemption_in_fleet(
-            nodes=nodes,
-            instances=instances,
-            candidates=[
-                c
-                for c in candidates_by_run_id.values()
-                if any(c.run_id in i.candidate_blocks for i in instances)
-            ],
+            nodes=nodes, instances=instances, candidates=list(candidates_by_run_id.values())
         )
         if plan is not None:
             plans.append(plan)
@@ -207,7 +186,9 @@ async def plan_preemption(
     plan = min(plans, key=lambda p: p.cost)
     run_models_to_wait_for = [
         run_models_by_id[r]
-        for r in plan.candidates_run_ids.union(*(i.stopping_run_ids for i in plan.instances))
+        for r in {c.run_id for c in plan.candidates}.union(
+            *(i.stopping_run_ids for i in plan.instances)
+        )
     ]
     return PreemptionPlan(
         instance_ids=[i.instance_id for i in plan.instances],
@@ -228,10 +209,7 @@ async def preempt_runs(
     run_ids: list[uuid.UUID],
     preemptor_run_name: str,
 ) -> None:
-    """
-    Stops the runs of `project` for the waiting run `preemptor_run_name` as `stop_runs` does,
-    unless they have stopped already. Commits the session.
-    """
+    """Stops the runs as `stop_runs` does unless they have stopped. Commits the session."""
     run_ids = sorted(run_ids)
     await session.commit()
     async with get_locker(get_db().dialect_name).lock_ctx(RunModel.__tablename__, run_ids):
@@ -266,10 +244,7 @@ async def has_stopping_jobs_on_instances(
     session: AsyncSession,
     instance_ids: list[uuid.UUID],
 ) -> bool:
-    """
-    Returns whether jobs that are stopping still use any of the instances,
-    including jobs that released their instance but still detach volumes from it.
-    """
+    """Includes jobs that released their instance but still detach volumes from it."""
     res = await session.execute(
         select(JobModel.id)
         .join(RunModel, RunModel.id == JobModel.run_id)
@@ -288,8 +263,6 @@ async def has_stopping_jobs_on_instances(
 
 @dataclass
 class _Candidate:
-    """A run that can be preempted."""
-
     run_id: uuid.UUID
     priority: int
     submitted_at: datetime
@@ -300,11 +273,9 @@ class _Candidate:
 class _InstanceCapacity:
     instance_id: uuid.UUID
     needed_blocks: int
-    """The blocks that a node of the waiting run needs on the instance."""
     free_blocks: int
     """The idle blocks and the blocks of jobs that stop already."""
     candidate_blocks: dict[uuid.UUID, int] = field(default_factory=dict)
-    """The blocks of the runs that can be preempted, by run."""
     stopping_run_ids: set[uuid.UUID] = field(default_factory=set)
 
     def fits(self, preempted_run_ids: set[uuid.UUID]) -> bool:
@@ -320,10 +291,6 @@ class _InstanceCapacity:
 class _Plan:
     instances: list[_InstanceCapacity]
     candidates: list[_Candidate]
-
-    @property
-    def candidates_run_ids(self) -> set[uuid.UUID]:
-        return {c.run_id for c in self.candidates}
 
     @property
     def cost(self) -> tuple[float, int]:
@@ -369,43 +336,29 @@ def _count_fitting_instances(
 def _can_preempt_run(
     run_model: RunModel,
     submitted_at: datetime,
-    project_id: uuid.UUID,
-    preemptor_queue_key: tuple[int, datetime, uuid.UUID],
-    preemptor_priority: int,
+    preemptor: RunModel,
     preemptor_waiting_since: datetime,
 ) -> bool:
     """
-    Returns whether the preemptor can preempt the run whose current submission was submitted
-    at `submitted_at`: a preemptible task of the same project that is not ahead in the queue,
-    and has a lower priority or started after the preemptor started to wait. The latter
-    keeps a run that is back in the queue, e.g. after it was preempted, from preempting
-    the runs that started before, so that one preemption does not cause a chain of them.
+    A run back in the queue, e.g. after it was preempted, does not preempt runs of its priority
+    that started before it came back, so that one preemption does not cause a chain of them.
     """
-    if run_model.project_id != project_id or run_model.status not in _PREEMPTIBLE_RUN_STATUSES:
-        return False
-    run_spec = get_run_spec(run_model)
     if (
-        not is_queued_run_spec(run_spec)
-        or not isinstance(run_spec.configuration, TaskConfiguration)
-        or not run_spec.configuration.preemptible
+        run_model.project_id != preemptor.project_id
+        or run_model.status not in _PREEMPTIBLE_RUN_STATUSES
+        or get_queue_key(run_model) < get_queue_key(preemptor)
     ):
         return False
-    queue_key = get_queue_key(
-        run_id=run_model.id,
-        priority=run_model.priority,
-        submitted_at=run_model.submitted_at,
-        next_triggered_at=run_model.next_triggered_at,
-    )
-    if queue_key < preemptor_queue_key:
+    run_spec = get_run_spec(run_model)
+    if not isinstance(run_spec.configuration, TaskConfiguration):
         return False
-    return run_model.priority < preemptor_priority or submitted_at > preemptor_waiting_since
+    if not run_spec.configuration.preemptible:
+        return False
+    return run_model.priority < preemptor.priority or submitted_at > preemptor_waiting_since
 
 
 async def _get_waiting_since(session: AsyncSession, run_model: RunModel, job: Job) -> datetime:
-    """
-    Returns when the run started to wait in the queue: when it entered the queue,
-    or when the job stopped running last time, e.g. when it was preempted.
-    """
+    """When the run entered the queue or, if it ran before, when its job last stopped."""
     queued_at = run_model.next_triggered_at or run_model.submitted_at
     last_provisioned_job_model = await get_last_provisioned_job_model(
         session=session,
@@ -449,47 +402,3 @@ def _get_instance_capacity(
                 capacity.candidate_blocks.get(job_model.run_id, 0) + blocks
             )
     return capacity
-
-
-async def _load_instance_job_models(
-    session: AsyncSession,
-    instance_ids: list[uuid.UUID],
-) -> list[JobModel]:
-    res = await session.execute(
-        select(JobModel)
-        .where(JobModel.instance_id.in_(instance_ids))
-        .options(
-            load_only(
-                JobModel.id,
-                JobModel.run_id,
-                JobModel.status,
-                JobModel.submitted_at,
-                JobModel.instance_id,
-                JobModel.job_runtime_data,
-            )
-        )
-    )
-    return list(res.scalars().all())
-
-
-async def _load_run_models_by_id(
-    session: AsyncSession,
-    run_ids: set[uuid.UUID],
-) -> dict[uuid.UUID, RunModel]:
-    res = await session.execute(
-        select(RunModel)
-        .where(RunModel.id.in_(run_ids))
-        .options(
-            load_only(
-                RunModel.id,
-                RunModel.run_name,
-                RunModel.project_id,
-                RunModel.status,
-                RunModel.priority,
-                RunModel.submitted_at,
-                RunModel.next_triggered_at,
-                RunModel.run_spec,
-            )
-        )
-    )
-    return {r.id: r for r in res.scalars().all()}

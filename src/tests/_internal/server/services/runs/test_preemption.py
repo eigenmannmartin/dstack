@@ -14,7 +14,6 @@ from dstack._internal.server.services.runs.preemption import (
     _Plan,
     _plan_preemption_in_fleet,
 )
-from dstack._internal.server.services.runs.queue import get_queue_key
 from dstack._internal.server.testing.common import get_run_spec
 
 _NOW = datetime(2023, 1, 2, 3, 4, tzinfo=timezone.utc)
@@ -132,11 +131,7 @@ class TestCanPreemptRun:
             _can_preempt_run(
                 run_model=run_model,
                 submitted_at=_NOW + timedelta(minutes=submitted_minutes),
-                project_id=project_id,
-                preemptor_queue_key=get_queue_key(
-                    run_id=uuid.uuid4(), priority=0, submitted_at=_NOW, next_triggered_at=None
-                ),
-                preemptor_priority=0,
+                preemptor=_run_model(project_id=project_id, submitted_at=_NOW),
                 preemptor_waiting_since=_NOW,
             )
             == expected
@@ -165,11 +160,7 @@ class TestCanPreemptRun:
         assert not _can_preempt_run(
             run_model=run_model,
             submitted_at=_NOW + timedelta(minutes=1),
-            project_id=project_id,
-            preemptor_queue_key=get_queue_key(
-                run_id=uuid.uuid4(), priority=0, submitted_at=_NOW, next_triggered_at=None
-            ),
-            preemptor_priority=0,
+            preemptor=_run_model(project_id=project_id, submitted_at=_NOW),
             preemptor_waiting_since=_NOW,
         )
 

@@ -108,8 +108,7 @@ def _get_job_id_to_update_map(
 def _get_run_update_map(run_model: models.RunModel) -> TerminatingRunUpdateMap:
     termination_reason = get_or_error(run_model.termination_reason)
     if termination_reason == RunTerminationReason.PREEMPTED:
-        # Back to the queue. The run is resubmitted at once and keeps its submission time,
-        # so it keeps its place in the queue.
+        # Back to the queue: resubmitted at once, keeping its submission time and its place.
         return TerminatingRunUpdateMap(
             status=RunStatus.PENDING,
             fleet_id=None,

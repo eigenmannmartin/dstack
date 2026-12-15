@@ -968,10 +968,6 @@ async def list_queued_runs(
     session: AsyncSession,
     project: ProjectModel,
 ) -> List[QueuedRun]:
-    """
-    Returns the task runs of the project that wait in the queue, in the queue order:
-    submitted runs that wait for capacity and pending runs that wait to be resubmitted.
-    """
     now = common_utils.get_current_datetime()
     res = await session.execute(
         select(RunModel)
@@ -985,7 +981,6 @@ async def list_queued_runs(
         .options(joinedload(RunModel.fleet).load_only(FleetModel.id, FleetModel.name))
         .options(raiseload(RunModel.jobs))
         .order_by(*QUEUE_ORDER_BY)
-        .execution_options(populate_existing=True)
     )
     run_models = list(res.scalars().all())
     job_models_by_run_id = await _list_job_models_by_run_id(

@@ -13,7 +13,6 @@ from sqlalchemy.orm import contains_eager, raiseload
 from sqlalchemy.orm.attributes import set_committed_value
 
 from dstack._internal.core.models.common import EntityReference
-from dstack._internal.core.models.configurations import RUN_PRIORITY_DEFAULT
 from dstack._internal.core.models.fleets import FleetSpec, InstanceGroupPlacement
 from dstack._internal.core.models.instances import (
     InstanceAvailability,
@@ -261,7 +260,6 @@ async def get_run_candidate_fleet_models_filters(
         session=session,
         project=project,
         run_model=run_model,
-        run_spec=run_spec,
     )
     is_fleet_imported_subquery = exists().where(
         ImportModel.project_id == project.id,
@@ -306,12 +304,8 @@ async def get_unusable_instance_ids(
     session: AsyncSession,
     project: ProjectModel,
     run_model: Optional[RunModel],
-    run_spec: RunSpec,
 ) -> list[uuid.UUID]:
-    """
-    Returns the instances that the run cannot use even if they are idle: the instances that
-    other jobs still detach volumes from, and the instances held for runs ahead in the queue.
-    """
+    """Instances the run cannot use even if idle: detaching volumes, or held for runs ahead."""
     # If another job freed the instance but is still trying to detach volumes,
     # do not provision on it to prevent attaching volumes that are currently detaching.
     detaching_instance_ids = await get_instances_ids_with_detaching_volumes(session)
@@ -319,11 +313,6 @@ async def get_unusable_instance_ids(
         session=session,
         project_id=project.id,
         run_model=run_model,
-        priority=(
-            run_spec.configuration.priority
-            if run_spec.configuration.priority is not None
-            else RUN_PRIORITY_DEFAULT
-        ),
     )
     return detaching_instance_ids + held_instance_ids
 
@@ -666,17 +655,12 @@ async def get_targeted_instance_offers(
     lock_instances: bool = False,
     run_model: Optional[RunModel] = None,
 ) -> list[tuple[InstanceModel, InstanceOfferWithAvailability]]:
-    """
-    Returns offers of the instances that the run targets with `instances`.
-    Pass `run_model` if the run is submitted, so that it can use instances held for runs
-    behind it in the queue.
-    """
+    """Pass `run_model` if the run is submitted: it may use instances held for runs behind it."""
     selectors = common_utils.get_or_error(run_spec.merged_profile.instances)
     unusable_instance_ids = await get_unusable_instance_ids(
         session=session,
         project=project,
         run_model=run_model,
-        run_spec=run_spec,
     )
     instances = await select_instances_by_selectors(
         session=session,

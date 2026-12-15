@@ -1032,10 +1032,7 @@ def can_create_new_cloud_instance_in_fleet(
     count: int = 1,
     active_instances_num: Optional[int] = None,
 ) -> bool:
-    """
-    Returns whether `count` new cloud instances fit into the fleet.
-    Pass `active_instances_num` if `fleet_model.instances` may not have all instances of the fleet.
-    """
+    """Pass `active_instances_num` if `fleet_model.instances` may not have all fleet instances."""
     if fleet_spec.configuration.ssh_config is not None:
         return False
     if active_instances_num is None:

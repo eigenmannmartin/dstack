@@ -554,16 +554,13 @@ class JobModel(PipelineModelMixin, BaseModel):
     )
     termination_reason_message: Mapped[Optional[str]] = mapped_column(Text)
     wait_reason: Mapped[Optional[str]] = mapped_column(Text)
-    """`wait_reason` is set while a submitted job of a queued task waits for capacity instead of
-    failing with no capacity. It says why the job could not be placed on the last attempt.
-    Cleared when the job is assigned, fails to start, or finds capacity that other pipelines have
-    locked for now. A job that is stopped while waiting keeps it. `None` for jobs that never waited.
+    """`wait_reason` says why a submitted job of a queued task waits for capacity, not failing.
+    Cleared when the job is assigned, fails to start, or finds capacity that is locked for now.
+    A stopped waiting job keeps it.
     """
     held_instance_ids: Mapped[Optional[str]] = mapped_column(Text)
-    """`held_instance_ids` is a JSON list of the instances that the waiting job of a queued task
-    holds after preempting runs on them, one for each node. While the job is submitted and has no
-    instance, runs behind its run in the queue cannot use the instances.
-    See `services/runs/preemption.py`.
+    """`held_instance_ids` is a JSON list of instances, one for each node, that a waiting job
+    holds after preempting runs on them. Runs behind it and other projects cannot use them.
     """
     disconnected_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime)
     """`disconnected_at` stores the first time connectivity issues were seen with the instance.

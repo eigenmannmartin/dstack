@@ -699,10 +699,6 @@ def get_shared_instances_with_offers(
     volumes: Optional[List[List[Volume]]] = None,
     include_busy_for_multinode: bool = False,
 ) -> list[tuple[InstanceModel, InstanceOfferWithAvailability]]:
-    """
-    Returns offers of shared instances. A multi-node job takes a whole instance, so busy
-    instances are skipped for it unless `include_busy_for_multinode` is set.
-    """
     instances_with_offers: list[tuple[InstanceModel, InstanceOfferWithAvailability]] = []
     offer_matcher = OfferMatcher(requirements)
     filtered_instances = filter_instances(

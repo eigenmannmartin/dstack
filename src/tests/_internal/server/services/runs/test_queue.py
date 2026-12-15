@@ -137,7 +137,7 @@ class TestGetHeldInstanceIds:
         )
 
         instance_ids = await get_held_instance_ids(
-            session=session, project_id=project.id, run_model=run, priority=run.priority
+            session=session, project_id=project.id, run_model=run
         )
 
         assert held_by_run not in instance_ids
@@ -145,24 +145,19 @@ class TestGetHeldInstanceIds:
             held[n] for n in ["higher-priority", "submitted-earlier", "other-project"]
         )
 
-    async def test_new_run_is_behind_runs_of_same_or_higher_priority(
-        self, test_db, session: AsyncSession
-    ):
+    async def test_new_run_cannot_use_held_instances(self, test_db, session: AsyncSession):
         user = await create_user(session=session)
         project = await create_project(session=session, owner=user)
         repo = await create_repo(session=session, project_id=project.id)
-        now = get_current_datetime()
-        held = {}
-        for run_name, priority in [("lower", 0), ("same", 10), ("higher", 20)]:
-            _, held[run_name] = await _create_holder(
-                session, project, repo, user, run_name, priority, now
-            )
-
-        instance_ids = await get_held_instance_ids(
-            session=session, project_id=project.id, run_model=None, priority=10
+        _, held = await _create_holder(
+            session, project, repo, user, "run", 0, get_current_datetime()
         )
 
-        assert sorted(instance_ids) == sorted([held["same"], held["higher"]])
+        instance_ids = await get_held_instance_ids(
+            session=session, project_id=project.id, run_model=None
+        )
+
+        assert instance_ids == [held]
 
 
 async def _create_holder(

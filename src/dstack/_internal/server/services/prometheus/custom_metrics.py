@@ -10,7 +10,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.samples import Sample
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, joinedload, load_only
+from sqlalchemy.orm import aliased, joinedload, load_only, raiseload
 
 from dstack._internal.core.models.instances import InstanceStatus
 from dstack._internal.core.models.runs import JobStatus, RunStatus
@@ -222,7 +222,6 @@ async def get_queue_metrics(session: AsyncSession) -> Iterable[Metric]:
     res = await session.execute(
         select(RunModel)
         .join(RunModel.project)
-        .join(RunModel.user)
         .where(
             ProjectModel.deleted == False,
             RunModel.deleted == False,
@@ -239,6 +238,7 @@ async def get_queue_metrics(session: AsyncSession) -> Iterable[Metric]:
             ),
             joinedload(RunModel.project).load_only(ProjectModel.name),
             joinedload(RunModel.user).load_only(UserModel.name),
+            raiseload(RunModel.jobs),
         )
     )
     metrics = _QueueMetrics()

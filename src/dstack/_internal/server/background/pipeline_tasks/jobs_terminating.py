@@ -307,7 +307,6 @@ class JobTerminatingWorker(Worker[JobTerminatingPipelineItem]):
         ):
             self._pipeline_hinter.hint_fetch(InstanceModel.__name__)
         if "instance_id" in result.job_update_map or result.detached_volumes:
-            # The job released its instance or volumes, so jobs waiting for capacity may fit now.
             async with get_session_ctx() as session:
                 await wake_jobs_waiting_for_capacity(
                     session=session,

@@ -727,14 +727,11 @@ class Run(CoreModel):
 
 
 class QueuedRun(CoreModel):
-    """A task run that waits in the queue of its project."""
-
     position: int
     """The position of the run in the queue of its project, starting from 1."""
     run: Run
     wait_reason: Optional[str] = None
-    """Why the run could not get capacity on the last attempt.
-    `None` if the run has not been tried yet or waits to be resubmitted."""
+    """`None` if the run has not been tried yet or waits to be resubmitted."""
 
 
 class JobPlan(CoreModel):

@@ -609,7 +609,11 @@ async def _apply_active_result(
         job_update_rows = _build_active_job_update_rows(
             job_id_to_update_map=result.job_id_to_update_map,
             unlock_job_ids=context.locked_job_ids,
-            waiting_job_ids=_get_waiting_job_ids(context.run_model),
+            waiting_job_ids={
+                j.id
+                for j in run_model.jobs
+                if j.status == JobStatus.SUBMITTED and j.wait_reason is not None
+            },
         )
         if job_update_rows:
             resolve_now_placeholders(job_update_rows, now=now)
@@ -708,20 +712,11 @@ def _build_active_job_update_rows(
         if job_id in unlock_job_ids:
             set_unlock_update_map_fields(update_row)
         if job_id not in waiting_job_ids or "status" in update_row:
-            # Jobs that wait for capacity are processed again on an interval
-            # since `last_processed_at`, so only `JobSubmittedPipeline` updates it,
-            # unless the job leaves the queue.
+            # Only `JobSubmittedPipeline` moves `last_processed_at` of a waiting job, since it sets
+            # when the job is re-checked, unless the job leaves the queue.
             set_processed_update_map_fields(update_row)
         job_update_rows.append(update_row)
     return job_update_rows
-
-
-def _get_waiting_job_ids(run_model: RunModel) -> set[uuid.UUID]:
-    return {
-        job_model.id
-        for job_model in run_model.jobs
-        if job_model.status == JobStatus.SUBMITTED and job_model.wait_reason is not None
-    }
 
 
 def _emit_active_job_status_change_events(

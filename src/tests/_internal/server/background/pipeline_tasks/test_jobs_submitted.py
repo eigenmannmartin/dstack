@@ -4004,7 +4004,6 @@ class TestJobSubmittedWorkerPreemptsRuns:
         assert victim.termination_reason == RunTerminationReason.PREEMPTED
         assert victim.skip_min_processing_interval
         messages = [e.message for e in await list_events(session)]
-        assert "Job preempts runs to take their instances: small" in messages
         assert "Run is preempted for run big ahead of it in the queue" in messages
 
     @pytest.mark.parametrize(
@@ -4280,7 +4279,7 @@ class TestJobSubmittedWorkerPreemptsRuns:
         assert older.status == RunStatus.RUNNING
         assert important.status == RunStatus.RUNNING
         messages = [e.message for e in await list_events(session)]
-        assert messages.count("Job preempts runs to take their instances: newer") == 1
+        assert messages.count("Run is preempted for run big ahead of it in the queue") == 1
 
     async def test_preempts_no_more_runs_while_volumes_detach_from_held_instance(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker
