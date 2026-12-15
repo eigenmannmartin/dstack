@@ -30,6 +30,11 @@ def test_run_to_job_termination_reason_works_with_all_enum_variants():
         assert isinstance(job_termination_reason, JobTerminationReason)
 
 
+def test_jobs_of_preempted_runs_are_terminated_as_preempted():
+    job_termination_reason = RunTerminationReason.PREEMPTED.to_job_termination_reason()
+    assert job_termination_reason == JobTerminationReason.PREEMPTED
+
+
 def test_run_termination_reason_to_status_works_with_all_enum_variants():
     for run_termination_reason in RunTerminationReason:
         run_status = run_termination_reason.to_status()
@@ -94,6 +99,7 @@ def test_get_error_returns_expected_messages():
         JobTerminationReason.ABORTED_BY_USER,
         JobTerminationReason.TERMINATED_BY_SERVER,
         JobTerminationReason.CONTAINER_EXITED_WITH_ERROR,
+        JobTerminationReason.PREEMPTED,
     ]
 
     for reason in JobTerminationReason:
@@ -109,6 +115,7 @@ def test_run_get_error_returns_none_for_specific_reasons():
         RunTerminationReason.JOB_FAILED,
         RunTerminationReason.STOPPED_BY_USER,
         RunTerminationReason.ABORTED_BY_USER,
+        RunTerminationReason.PREEMPTED,
     ]
 
     for reason in RunTerminationReason:

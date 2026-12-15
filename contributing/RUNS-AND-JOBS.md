@@ -86,3 +86,22 @@ Services' jobs lifecycle has some modifications:
 
 - During STEP 3, once the primary job of a replica is `RUNNING` and ready to receive traffic, `JobRunningPipeline` registers that replica on the gateway. If the gateway is not accessible, the job fails with a gateway-related termination reason.
 - During STEP 5, `JobTerminatingPipeline` does not stop the replica until every running gateway replica has unregistered it, so that requests stop arriving first. Gateway replicas unregister replicas that are no longer `RUNNING` when they sync, and the pipeline asks them to sync right away. The wait is capped at a minute, since a gateway replica that cannot be reached never unregisters anything. Aborted jobs are not waited for. The in-server proxy stops routing requests to a replica as soon as it is no longer `RUNNING`, so it needs no wait.
+
+## Task queue
+
+The tasks of a project wait for capacity in a queue (`services/runs/queue.py`). Keep these invariants, which span several pipelines:
+
+- The order is `QUEUE_ORDER_BY`: `priority` descending, then `RUN_QUEUED_AT` (the submission time, or the last trigger time of a scheduled run), then id. It is computed, not stored, so a `priority` change applies at once. It is best effort: a job that cannot be assigned does not block the jobs behind it.
+- Only the master job (`job_num == 0`) of a task waits (`_can_wait_for_capacity`): it stays `SUBMITTED` with `JobModel.wait_reason` set instead of failing with no capacity. Failures to provision new capacity keep the regular retry.
+- When the master job of a node group takes idle instances for all jobs of the group at once (`assign_node_group`), the other jobs keep `waiting_master_job` and take no locks of their own: the fetcher skips them, and `RunPipeline` locks either all jobs of a run or none.
+- A waiting job is re-checked 30 seconds after its `last_processed_at`, so only `JobSubmittedPipeline` moves it: `RunPipeline` locks and unlocks waiting jobs without touching it. Code that frees capacity (an instance released, volumes detached) calls `wake_jobs_waiting_for_capacity` in a separate transaction.
+
+### Preemption
+
+A waiting task stops `preemptible` tasks behind it to take their instances (`services/runs/preemption.py`), after kube-scheduler preemption and Kueue's `LowerOrNewerEqualPriority` policy.
+
+- Only a master job whose run is one node group without network volumes or `instances` preempts (`_can_preempt`), and only on existing instances of its own project's candidate fleets: if a fleet can add instances and its backends have offers, the job provisions them (`_select_assignment` checks offers first).
+- A run can be preempted if it is a task of the same project with `preemptible: true`, behind the preemptor in the queue, with a lower priority or a current submission newer than the time the preemptor started waiting. The last condition stops chains: a run back in the queue does not preempt same-priority runs that started before it came back.
+- `plan_preemption` picks runs from the least important (lowest priority, then newest submission) until all nodes fit, then spares the most important ones it does not need. The blocks of stopping jobs count as free. The job holds the planned instances in `JobModel.held_instance_ids` and does not plan again while jobs on them stop (`has_stopping_jobs_on_instances`).
+- Wherever instances are picked, targeted `instances` included, `get_unusable_instance_ids` must exclude held instances for runs behind the holder and for other projects, and fleet growth checks must still count them (`count_active_instances_by_fleet`). Preempting takes run locks, so it never happens while the job holds fleet or instance locks (`can_preempt=False` in `_handle_no_capacity`).
+- `RunPipeline` returns a preempted run to `PENDING` with `resubmission_attempt = 0` and its `submitted_at` kept, so that it keeps its place, and only if its termination reason is still `PREEMPTED`. The run then waits, and its no-capacity failures are retried, whatever its `retry` (`is_back_in_queue_after_preemption`, `_failed_with_no_capacity_after_preemption`).

@@ -132,6 +132,13 @@ export const runApi = createApi({
             },
         }),
 
+        getQueue: builder.query<IQueuedRun[], { project_name: string }>({
+            query: ({ project_name }) => ({
+                url: API.PROJECTS.RUNS_LIST_QUEUE(project_name),
+                method: 'POST',
+            }),
+        }),
+
         getModels: builder.query<IModelExtended[], TModelsRequestParams>({
             // TODO: List models on the server. The runs list can't tell the runs that have a model,
             // so the browser reads runs page by page and keeps those with a model: every active run,
@@ -204,4 +211,5 @@ export const {
     useDeleteRunsMutation,
     useGetModelsQuery,
     useGetMetricsQuery,
+    useGetQueueQuery,
 } = runApi;

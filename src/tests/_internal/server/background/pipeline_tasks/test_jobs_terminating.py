@@ -1056,6 +1056,76 @@ class TestJobTerminatingWorker:
         assert instance.lock_expires_at is None
         assert instance.lock_owner is None
 
+    async def test_wakes_jobs_waiting_for_capacity_when_capacity_frees(
+        self, test_db, session: AsyncSession, worker: JobTerminatingWorker
+    ):
+        user = await create_user(session=session)
+        project = await create_project(session=session, owner=user)
+        other_project = await create_project(session=session, owner=user, name="other-project")
+        volume = await create_volume(
+            session=session,
+            project=project,
+            user=user,
+            status=VolumeStatus.ACTIVE,
+            backend=BackendType.AWS,
+            volume_provisioning_data=get_volume_provisioning_data(),
+        )
+        instance = await create_instance(
+            session=session,
+            project=project,
+            status=InstanceStatus.BUSY,
+            volumes=[volume],
+        )
+        repo = await create_repo(session=session, project_id=project.id)
+        other_repo = await create_repo(session=session, project_id=other_project.id)
+        run = await create_run(session=session, project=project, repo=repo, user=user)
+        job = await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.TERMINATING,
+            termination_reason=JobTerminationReason.TERMINATED_BY_USER,
+            job_provisioning_data=get_job_provisioning_data(dockerized=False),
+            instance=instance,
+        )
+        waiting_run = await create_run(
+            session=session, project=project, repo=repo, user=user, run_name="waiting"
+        )
+        waiting_job = await create_job(
+            session=session, run=waiting_run, wait_reason="Fleet is at capacity"
+        )
+        other_project_run = await create_run(
+            session=session, project=other_project, repo=other_repo, user=user
+        )
+        other_project_job = await create_job(
+            session=session, run=other_project_run, wait_reason="Fleet is at capacity"
+        )
+
+        async def process_job(volume_detached: bool) -> None:
+            _lock_job(job)
+            await session.commit()
+            backend_mock = Mock()
+            backend_mock.compute.return_value = Mock(spec=ComputeMockSpec)
+            backend_mock.compute.return_value.is_volume_detached.return_value = volume_detached
+            with patch(
+                "dstack._internal.server.services.backends.cache.lease_project_backend_by_type",
+                mock_lease(backend_mock),
+            ):
+                await worker.process(_job_to_pipeline_item(job))
+            for model in [job, waiting_job, other_project_job]:
+                await session.refresh(model)
+
+        # The job releases the instance, but the volume is still attached.
+        await process_job(volume_detached=False)
+        assert job.status == JobStatus.TERMINATING
+        assert waiting_job.skip_min_processing_interval
+        assert not other_project_job.skip_min_processing_interval
+        cast(Mock, worker._pipeline_hinter.hint_fetch).assert_any_call(JobModel.__name__)
+
+        waiting_job.skip_min_processing_interval = False
+        await process_job(volume_detached=True)
+        assert job.status == JobStatus.TERMINATED
+        assert waiting_job.skip_min_processing_interval
+
     async def test_terminates_job(
         self, test_db, session: AsyncSession, worker: JobTerminatingWorker
     ):

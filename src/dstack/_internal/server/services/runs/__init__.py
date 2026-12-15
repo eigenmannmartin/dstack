@@ -31,6 +31,7 @@ from dstack._internal.core.models.runs import (
     JobSubmission,
     JobTerminationReason,
     ProbeSpec,
+    QueuedRun,
     Run,
     RunFleet,
     RunPlan,
@@ -73,6 +74,11 @@ from dstack._internal.server.services.pipelines import PipelineHinterProtocol
 from dstack._internal.server.services.plugins import apply_plugin_policies
 from dstack._internal.server.services.probes import is_probe_ready
 from dstack._internal.server.services.runs.plan import get_job_plans
+from dstack._internal.server.services.runs.queue import (
+    QUEUE_ORDER_BY,
+    get_queued_run_status_filter,
+    is_queued_run_spec,
+)
 from dstack._internal.server.services.runs.service_router_worker_sync import (
     ensure_service_router_worker_sync_row,
 )
@@ -958,6 +964,64 @@ async def delete_runs(
         await session.commit()
 
 
+async def list_queued_runs(
+    session: AsyncSession,
+    project: ProjectModel,
+) -> List[QueuedRun]:
+    now = common_utils.get_current_datetime()
+    res = await session.execute(
+        select(RunModel)
+        .where(
+            RunModel.project_id == project.id,
+            RunModel.deleted == False,
+            get_queued_run_status_filter(now),
+        )
+        .options(joinedload(RunModel.project).load_only(ProjectModel.id, ProjectModel.name))
+        .options(joinedload(RunModel.user).load_only(UserModel.name))
+        .options(joinedload(RunModel.fleet).load_only(FleetModel.id, FleetModel.name))
+        .options(raiseload(RunModel.jobs))
+        .order_by(*QUEUE_ORDER_BY)
+    )
+    run_models = list(res.scalars().all())
+    job_models_by_run_id = await _list_job_models_by_run_id(
+        session=session,
+        run_models=run_models,
+        include_jobs=True,
+        job_submissions_limit=1,
+        return_in_api=True,
+    )
+    queued_runs = []
+    for run_model in run_models:
+        job_models = job_models_by_run_id.get(run_model.id, [])
+        try:
+            run = run_model_to_run(
+                run_model,
+                return_in_api=True,
+                job_submissions_limit=1,
+                loaded_jobs=job_models,
+            )
+        except pydantic.ValidationError:
+            logger.debug("Can't load queued run %s", run_model.run_name)
+            continue
+        if not is_queued_run_spec(run.run_spec):
+            continue
+        queued_runs.append(
+            QueuedRun(
+                position=len(queued_runs) + 1,
+                run=run,
+                wait_reason=_get_wait_reason(job_models),
+            )
+        )
+    return queued_runs
+
+
+def _get_wait_reason(job_models: List[JobModel]) -> Optional[str]:
+    for job_model in job_models:
+        if job_model.status == JobStatus.SUBMITTED and job_model.wait_reason is not None:
+            return job_model.wait_reason
+    return None
+
+
 def run_model_to_run(
     run_model: RunModel,
     include_jobs: bool = True,
@@ -1093,6 +1157,13 @@ def _get_run_status_message(run_model: RunModel, job_models: List[JobModel]) -> 
     if all(job_models[-1].status == JobStatus.PULLING for job_models in job_models_grouped_by_job):
         # Show `pulling`` if last job submission of all jobs is pulling
         return "pulling"
+
+    if run_model.status == RunStatus.SUBMITTED and any(
+        job_models[-1].status == JobStatus.SUBMITTED and job_models[-1].wait_reason is not None
+        for job_models in job_models_grouped_by_job
+    ):
+        # Show `waiting` if a job of a queued task waits for capacity
+        return "waiting"
 
     if run_model.status in [RunStatus.SUBMITTED, RunStatus.PENDING]:
         # Show `retrying` if any job caused the run to retry

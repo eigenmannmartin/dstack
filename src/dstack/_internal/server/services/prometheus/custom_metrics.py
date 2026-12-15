@@ -10,7 +10,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.samples import Sample
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, joinedload, load_only
+from sqlalchemy.orm import aliased, joinedload, load_only, raiseload
 
 from dstack._internal.core.models.instances import InstanceStatus
 from dstack._internal.core.models.runs import JobStatus, RunStatus
@@ -27,6 +27,11 @@ from dstack._internal.server.models import (
 from dstack._internal.server.services.instances import get_instance_offer
 from dstack._internal.server.services.jobs import get_job_provisioning_data, get_job_runtime_data
 from dstack._internal.server.services.runs import get_run_spec
+from dstack._internal.server.services.runs.queue import (
+    QUEUE_ORDER_BY,
+    get_queued_run_status_filter,
+    is_queued_run_spec,
+)
 from dstack._internal.utils.common import get_current_datetime
 
 
@@ -35,6 +40,7 @@ async def get_metrics(session: AsyncSession) -> str:
         await get_instance_metrics(session),
         await get_run_metrics(session),
         await get_job_metrics(session),
+        await get_queue_metrics(session),
     )
     return "\n".join(_render_metrics(metrics_iter)) + "\n"
 
@@ -206,6 +212,55 @@ async def get_job_metrics(session: AsyncSession) -> Iterable[Metric]:
     return metrics.values()
 
 
+async def get_queue_metrics(session: AsyncSession) -> Iterable[Metric]:
+    res = await session.execute(
+        select(ProjectModel.name).where(ProjectModel.deleted == False).order_by(ProjectModel.name)
+    )
+    # Report empty queues as zero so that queue lengths do not disappear when queues drain
+    queue_lengths = dict.fromkeys(res.scalars().all(), 0)
+    now = get_current_datetime()
+    res = await session.execute(
+        select(RunModel)
+        .join(RunModel.project)
+        .where(
+            ProjectModel.deleted == False,
+            RunModel.deleted == False,
+            get_queued_run_status_filter(now),
+        )
+        .order_by(ProjectModel.name, *QUEUE_ORDER_BY)
+        .options(
+            load_only(
+                RunModel.id,
+                RunModel.run_name,
+                RunModel.run_spec,
+                RunModel.submitted_at,
+                RunModel.next_triggered_at,
+            ),
+            joinedload(RunModel.project).load_only(ProjectModel.name),
+            joinedload(RunModel.user).load_only(UserModel.name),
+            raiseload(RunModel.jobs),
+        )
+    )
+    metrics = _QueueMetrics()
+    for run_model in res.scalars().all():
+        if not is_queued_run_spec(get_run_spec(run_model)):
+            continue
+        project_name = run_model.project.name
+        queue_lengths[project_name] = queue_lengths.get(project_name, 0) + 1
+        labels: dict[str, str] = {
+            "dstack_project_name": project_name,
+            "dstack_user_name": run_model.user.name,
+            "dstack_run_name": run_model.run_name,
+            "dstack_run_id": str(run_model.id),
+        }
+        queued_at = run_model.next_triggered_at or run_model.submitted_at
+        wait_duration = (now - queued_at).total_seconds()
+        metrics.add_sample(_QUEUE_RUN_WAIT_DURATION, labels, max(wait_duration, 0.0))
+    for project_name, queue_length in queue_lengths.items():
+        metrics.add_sample(_QUEUE_RUNS, {"dstack_project_name": project_name}, queue_length)
+    return metrics.values()
+
+
 _COUNTER = "counter"
 _GAUGE = "gauge"
 
@@ -227,6 +282,8 @@ _JOB_MEMORY_WORKING_SET = "dstack_job_memory_working_set_bytes"
 _JOB_GPU_USAGE_RATIO = "dstack_job_gpu_usage_ratio"
 _JOB_GPU_MEMORY_TOTAL = "dstack_job_gpu_memory_total_bytes"
 _JOB_GPU_MEMORY_USAGE = "dstack_job_gpu_memory_usage_bytes"
+_QUEUE_RUNS = "dstack_queue_runs"
+_QUEUE_RUN_WAIT_DURATION = "dstack_queue_run_wait_seconds"
 
 
 class _Metrics(dict[str, Metric]):
@@ -287,6 +344,17 @@ class _JobMetrics(_Metrics):
         (_JOB_GPU_USAGE_RATIO, _GAUGE, "Job GPU usage, percent (as 0.0-1.0)"),
         (_JOB_GPU_MEMORY_TOTAL, _GAUGE, "Total GPU memory allocated for the job, bytes"),
         (_JOB_GPU_MEMORY_USAGE, _GAUGE, "GPU memory used by the job, bytes"),
+    ]
+
+
+class _QueueMetrics(_Metrics):
+    metrics = [
+        (_QUEUE_RUNS, _GAUGE, "Number of task runs in the project queue"),
+        (
+            _QUEUE_RUN_WAIT_DURATION,
+            _GAUGE,
+            "Seconds since the queued run was submitted or, if scheduled, triggered",
+        ),
     ]
 
 

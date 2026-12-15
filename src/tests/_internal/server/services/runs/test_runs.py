@@ -238,6 +238,9 @@ class TestListUserRuns:
             status=JobStatus.SUBMITTED,
         )
 
+        waiting = await create_listed_run("waiting", RunStatus.SUBMITTED)
+        await create_job(session=session, run=waiting, wait_reason="Fleet is at capacity")
+
         no_retry = await create_listed_run("no-retry", RunStatus.PENDING)
         await create_job(
             session=session,
@@ -320,6 +323,7 @@ class TestListUserRuns:
             "all-pulling": "pulling",
             "some-pulling": "provisioning",
             "retrying": "retrying",
+            "waiting": "waiting",
             "no-retry": "pending",
             "newer-termination": "pending",
             "finished-failed": "failed",

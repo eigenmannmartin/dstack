@@ -99,6 +99,56 @@ class TestRunActiveWorker:
         assert run.status == RunStatus.PROVISIONING
         assert run.lock_token is None
 
+    @pytest.mark.parametrize("deployment_num", [0, 1])
+    async def test_keeps_last_processed_at_of_jobs_waiting_for_capacity(
+        self, test_db, session: AsyncSession, worker: RunWorker, deployment_num: int
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_spec=get_run_spec(
+                repo_id=repo.name, configuration=TaskConfiguration(commands=["echo"], nodes=2)
+            ),
+            status=RunStatus.SUBMITTED,
+            # A priority change with `dstack apply` bumps `deployment_num` in place.
+            deployment_num=deployment_num,
+        )
+        last_processed_at = get_current_datetime() - timedelta(seconds=20)
+        waiting_job = await create_job(
+            session=session,
+            run=run,
+            deployment_num=0,
+            last_processed_at=last_processed_at,
+            wait_reason="Fleet is at capacity",
+        )
+        other_job = await create_job(
+            session=session,
+            run=run,
+            job_num=1,
+            deployment_num=0,
+            last_processed_at=last_processed_at,
+            waiting_master_job=True,
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(waiting_job)
+        await session.refresh(other_job)
+        assert waiting_job.deployment_num == deployment_num
+        # `JobSubmittedPipeline` processes waiting jobs again on an interval since
+        # `last_processed_at`, so processing the run must not move it.
+        assert waiting_job.last_processed_at == last_processed_at
+        assert waiting_job.lock_token is None
+        assert other_job.last_processed_at > last_processed_at
+        assert other_job.lock_token is None
+
     async def test_transitions_provisioning_to_running(
         self, test_db, session: AsyncSession, worker: RunWorker
     ) -> None:
@@ -638,6 +688,59 @@ class TestRunActiveWorker:
         assert superseded_job.id not in [j.id for j in jobs]
         assert interrupted_job.id in [j.id for j in jobs]
         assert jobs[-1].status == JobStatus.SUBMITTED
+
+    @pytest.mark.parametrize(
+        ("last_provisioned_termination_reason", "retries"),
+        [
+            pytest.param(JobTerminationReason.PREEMPTED, True, id="preempted"),
+            pytest.param(JobTerminationReason.INTERRUPTED_BY_NO_CAPACITY, False, id="interrupted"),
+        ],
+    )
+    async def test_retries_no_capacity_without_retry_only_after_preemption(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: RunWorker,
+        last_provisioned_termination_reason: JobTerminationReason,
+        retries: bool,
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run_spec = get_run_spec(
+            repo_id=repo.name,
+            configuration=TaskConfiguration(commands=["echo hello"], preemptible=True),
+        )
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_spec=run_spec,
+            status=RunStatus.SUBMITTED,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.TERMINATED,
+            termination_reason=last_provisioned_termination_reason,
+            submission_num=0,
+            job_provisioning_data=get_job_provisioning_data(),
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            submission_num=1,
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == (RunStatus.PENDING if retries else RunStatus.TERMINATING)
 
     async def test_retries_scheduled_run_no_capacity_from_trigger_time(
         self, test_db, session: AsyncSession, worker: RunWorker

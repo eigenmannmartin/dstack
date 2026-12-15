@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional, Sequence, Union
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, contains_eager, joinedload, load_only, selectinload
 
@@ -39,6 +39,7 @@ from dstack._internal.core.models.profiles import (
     DEFAULT_RUN_TERMINATION_IDLE_TIME,
     CreationPolicy,
     Profile,
+    RetryEvent,
     TerminationPolicy,
 )
 from dstack._internal.core.models.resources import Memory
@@ -52,7 +53,7 @@ from dstack._internal.core.models.runs import (
     Requirements,
     Run,
 )
-from dstack._internal.core.models.volumes import Volume
+from dstack._internal.core.models.volumes import Volume, VolumeMountPoint
 from dstack._internal.core.services.profiles import get_termination
 from dstack._internal.server import settings
 from dstack._internal.server.background.pipeline_tasks.base import (
@@ -88,6 +89,7 @@ from dstack._internal.server.services.backends import cache as backends_cache
 from dstack._internal.server.services.docker import apply_server_docker_defaults
 from dstack._internal.server.services.fleets import (
     can_create_new_cloud_instance_in_fleet,
+    count_active_instances_by_fleet,
     get_fleet_master_instance_provisioning_data,
     get_fleet_spec,
     get_next_instance_num,
@@ -141,6 +143,22 @@ from dstack._internal.server.services.runs.plan import (
     get_targeted_instance_offers,
     select_run_candidate_fleet_models_with_filters,
 )
+from dstack._internal.server.services.runs.preemption import (
+    has_stopping_jobs_on_instances,
+    plan_preemption,
+    preempt_runs,
+)
+from dstack._internal.server.services.runs.queue import (
+    RUN_QUEUED_AT,
+    dump_held_instance_ids,
+    is_queued_run_spec,
+    load_held_instance_ids,
+)
+from dstack._internal.server.services.runs.retry import (
+    get_last_provisioned_job_model,
+    get_retry_started_at,
+    is_back_in_queue_after_preemption,
+)
 from dstack._internal.server.services.runs.spec import (
     check_run_spec_requires_instance_mounts,
 )
@@ -152,6 +170,9 @@ from dstack._internal.utils.interpolator import InterpolatorError
 from dstack._internal.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+_WAITING_JOB_PROCESSING_INTERVAL = timedelta(seconds=30)
+"""Released capacity wakes the first waiting jobs earlier, see `wake_jobs_waiting_for_capacity`."""
 
 
 @dataclass
@@ -258,7 +279,15 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                         ),
                         or_(
                             JobModel.skip_min_processing_interval == True,
-                            JobModel.last_processed_at <= now - self._min_processing_interval,
+                            and_(
+                                or_(
+                                    JobModel.wait_reason.is_(None),
+                                    # The lock was reset for a retry, so retry like other jobs.
+                                    JobModel.lock_owner == JobSubmittedPipeline.__name__,
+                                ),
+                                JobModel.last_processed_at <= now - self._min_processing_interval,
+                            ),
+                            JobModel.last_processed_at <= now - _WAITING_JOB_PROCESSING_INTERVAL,
                             JobModel.last_processed_at == JobModel.submitted_at,
                         ),
                         or_(
@@ -272,7 +301,22 @@ class JobSubmittedFetcher(Fetcher[JobSubmittedPipelineItem]):
                             JobModel.lock_owner == JobSubmittedPipeline.__name__,
                         ),
                     )
-                    .order_by(RunModel.priority.desc(), JobModel.last_processed_at.asc())
+                    .order_by(
+                        RunModel.priority.desc(),
+                        # Jobs woken up by released capacity take it in the queue order.
+                        # Other jobs take turns, so that no job is left behind.
+                        case(
+                            (
+                                and_(
+                                    JobModel.wait_reason.is_not(None),
+                                    JobModel.skip_min_processing_interval,
+                                ),
+                                RUN_QUEUED_AT,
+                            ),
+                            else_=JobModel.last_processed_at,
+                        ).asc(),
+                        JobModel.last_processed_at.asc(),
+                    )
                     .limit(limit)
                     .with_for_update(skip_locked=True, key_share=True, of=JobModel)
                     .options(
@@ -436,6 +480,7 @@ class _ExistingInstanceAssignment:
     fleet_id: uuid.UUID
     master_job_provisioning_data: Optional[JobProvisioningData]
     volumes: list[list[Volume]]
+    assign_node_group: bool = False
 
 
 @dataclass
@@ -538,11 +583,15 @@ async def _process_assignment(context: _SubmittedJobContext) -> _AssignmentResul
             preconditions=preconditions,
         )
 
-    candidate_fleet_models = await _load_assignment_candidate_fleets(context=context)
+    (
+        candidate_fleet_models,
+        active_instances_num_by_fleet_id,
+    ) = await _load_assignment_candidate_fleets(context=context)
     return await _select_assignment(
         context=context,
         preconditions=preconditions,
         candidate_fleet_models=candidate_fleet_models,
+        active_instances_num_by_fleet_id=active_instances_num_by_fleet_id,
     )
 
 
@@ -550,10 +599,15 @@ async def _select_assignment(
     context: _SubmittedJobContext,
     preconditions: _ProcessedPreconditions,
     candidate_fleet_models: list[FleetModel],
+    active_instances_num_by_fleet_id: dict[uuid.UUID, int],
 ) -> _AssignmentResult:
     creation_policy = context.run.run_spec.merged_profile.creation_policy
     # Getting backend offers can be slow, so fleet selection must happen outside the DB transaction.
-    fleet_model, fleet_instances_with_offers, _ = await find_optimal_fleet_with_offers(
+    (
+        fleet_model,
+        fleet_instances_with_offers,
+        backend_offers,
+    ) = await find_optimal_fleet_with_offers(
         project=context.project,
         fleet_models=candidate_fleet_models,
         run_model=context.run_model,
@@ -569,11 +623,43 @@ async def _select_assignment(
     if fleet_model is None:
         return _NoFleetAssignment()
 
+    assign_node_group = False
+    if len(context.jobs_to_provision) > 1 and not preconditions.prepared_job_volumes.volumes:
+        node_group_instance_offers = []
+        if fleet_instances_with_offers:
+            node_group_instance_offers = _select_node_group_instance_offers(
+                context=context,
+                fleet_model=fleet_model,
+                master_instance_offer=fleet_instances_with_offers[0],
+            )
+        missing_instances = len(context.jobs_to_provision) - len(node_group_instance_offers)
+        assign_node_group = missing_instances == 0
+        if not assign_node_group and (
+            creation_policy == CreationPolicy.REUSE
+            # A job that preempted runs for its nodes waits for all their instances.
+            or len(load_held_instance_ids(context.job_model.held_instance_ids)) > 0
+            or not can_create_new_cloud_instance_in_fleet(
+                fleet_model,
+                get_fleet_spec(fleet_model),
+                count=missing_instances,
+                active_instances_num=active_instances_num_by_fleet_id.get(fleet_model.id),
+            )
+        ):
+            # Do not hold some nodes while waiting for the rest.
+            return _TerminateSubmittedJobResult(
+                reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+                message=(
+                    f"Not enough idle instances in fleet {fleet_model.name}"
+                    f" for {len(context.jobs_to_provision)} nodes"
+                ),
+            )
+
     if fleet_instances_with_offers:
         return _ExistingInstanceAssignment(
             fleet_id=fleet_model.id,
             master_job_provisioning_data=preconditions.master_job_provisioning_data,
             volumes=preconditions.prepared_job_volumes.volumes,
+            assign_node_group=assign_node_group,
         )
 
     if creation_policy == CreationPolicy.REUSE:
@@ -586,6 +672,25 @@ async def _select_assignment(
         return _TerminateSubmittedJobResult(
             reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
             message="Cannot provision instances for jobs with volumes in imported fleets",
+        )
+
+    if not can_create_new_cloud_instance_in_fleet(
+        fleet_model,
+        get_fleet_spec(fleet_model),
+        active_instances_num=active_instances_num_by_fleet_id.get(fleet_model.id),
+    ):
+        # Checked without the fleet lock too, so that the job can wait and preempt runs.
+        return _TerminateSubmittedJobResult(
+            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            message="Fleet is at capacity",
+        )
+
+    if context.run_model.fleet is None and len(backend_offers) == 0:
+        # Checked before provisioning too, so that the job can wait in the queue and preempt runs.
+        # Backend offers are unknown if the master job has already chosen the run's fleet.
+        return _TerminateSubmittedJobResult(
+            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            message=_get_no_offers_message(fleet_name=fleet_model.name),
         )
 
     return _NewCapacityAssignment(fleet_id=fleet_model.id)
@@ -605,6 +710,7 @@ async def _select_targeted_instance_assignment(
             volumes=preconditions.prepared_job_volumes.volumes,
             exclude_not_available=True,
             fleet_id=context.run_model.fleet_id,
+            run_model=context.run_model,
         )
     if len(instance_offers) < _get_required_targeted_instance_offers(context):
         return _NoFleetAssignment()
@@ -635,6 +741,14 @@ async def _apply_assignment_result(
             return
 
         if isinstance(assignment, _TerminateSubmittedJobResult):
+            if assignment.reason == JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY:
+                await _handle_no_capacity(
+                    session=session,
+                    job_model=job_model,
+                    context=context,
+                    message=assignment.message,
+                )
+                return
             await _terminate_submitted_job(
                 session=session,
                 job_model=job_model,
@@ -647,7 +761,7 @@ async def _apply_assignment_result(
             await _apply_no_fleet_selection(
                 session=session,
                 job_model=job_model,
-                run=context.run,
+                context=context,
             )
             return
 
@@ -672,11 +786,12 @@ async def _apply_assignment_result(
                     return
                 fleet_spec = get_fleet_spec(fleet_model)
                 if not can_create_new_cloud_instance_in_fleet(fleet_model, fleet_spec):
-                    await _terminate_submitted_job(
+                    await _handle_no_capacity(
                         session=session,
                         job_model=job_model,
-                        reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+                        context=context,
                         message="Fleet is at capacity",
+                        can_preempt=False,
                     )
                     return
                 instance_model = _create_placeholder_instance(
@@ -698,6 +813,8 @@ async def _apply_assignment_result(
                 )
                 job_model.fleet_id = assignment.fleet_id
                 job_model.instance_assigned = True
+                job_model.wait_reason = None
+                job_model.held_instance_ids = None
                 job_model.skip_min_processing_interval = True
                 await _mark_job_processed(session=session, job_model=job_model)
             return
@@ -724,6 +841,20 @@ async def _apply_assignment_result(
                 )
                 await _mark_job_processed(session=session, job_model=job_model)
                 return
+
+            node_group_job_models: Optional[dict[int, JobModel]] = {}
+            if assignment.assign_node_group:
+                # Loaded before the instances are locked, so that nothing is awaited
+                # between locking the instances and assigning them.
+                node_group_job_models = await _load_node_group_job_models(session, context)
+                if node_group_job_models is None:
+                    logger.debug(
+                        "%s: other jobs of the node group no longer wait for instances",
+                        fmt(context.job_model),
+                    )
+                    job_model.wait_reason = None
+                    await _mark_job_processed(session=session, job_model=job_model)
+                    return
 
             fleet_model = await _lock_assignment_fleet_for_existing_instance_assignment(
                 exit_stack=exit_stack,
@@ -754,14 +885,36 @@ async def _apply_assignment_result(
                 await _reset_job_lock_for_retry(session=session, item=item)
                 return
 
-            instance_model, current_offer = current_instance_offers[0]
-            _assign_instance_to_job(
-                session=session,
-                job_model=job_model,
-                instance_model=instance_model,
-                offer=current_offer,
-                multinode=context.multinode,
-            )
+            job_instance_offers = [(job_model, *current_instance_offers[0])]
+            if assignment.assign_node_group:
+                node_group_instance_offers = _select_node_group_instance_offers(
+                    context=context,
+                    fleet_model=fleet_model,
+                    master_instance_offer=current_instance_offers[0],
+                )
+                if len(node_group_instance_offers) < len(context.jobs_to_provision):
+                    # The instances are taken or locked by now. Unlock the job fully, not waiting:
+                    # other pipelines may lock one of many instances on many attempts in a row,
+                    # and `RunPipeline` must be able to lock the run's jobs between them.
+                    logger.debug(
+                        "%s: failed to lock instances for all jobs of the node group",
+                        fmt(context.job_model),
+                    )
+                    job_model.wait_reason = None
+                    await _mark_job_processed(session=session, job_model=job_model)
+                    return
+                job_instance_offers.extend(
+                    (node_group_job_models[job.job_spec.job_num], instance_model, offer)
+                    for job, instance_model, offer in node_group_instance_offers[1:]
+                )
+            for assigned_job_model, instance_model, current_offer in job_instance_offers:
+                _assign_instance_to_job(
+                    session=session,
+                    job_model=assigned_job_model,
+                    instance_model=instance_model,
+                    offer=current_offer,
+                    multinode=context.multinode,
+                )
             await _mark_job_processed(session=session, job_model=job_model)
 
 
@@ -1007,7 +1160,8 @@ async def _prepare_job_volumes(
 
 async def _load_assignment_candidate_fleets(
     context: _SubmittedJobContext,
-) -> list[FleetModel]:
+) -> tuple[list[FleetModel], dict[uuid.UUID, int]]:
+    """Also counts the active instances of each fleet, including the ones the job cannot use."""
     async with get_session_ctx() as session:
         fleet_filters, instance_filters = await get_run_candidate_fleet_models_filters(
             session=session,
@@ -1024,43 +1178,138 @@ async def _load_assignment_candidate_fleets(
             instance_filters=instance_filters,
             lock_instances=False,
         )
-        return fleets_with_instances + fleets_without_instances
+        fleet_models = fleets_with_instances + fleets_without_instances
+        active_instances_num_by_fleet_id = await count_active_instances_by_fleet(
+            session=session, fleet_ids=[f.id for f in fleet_models]
+        )
+        return fleet_models, active_instances_num_by_fleet_id
 
 
 async def _apply_no_fleet_selection(
     session: AsyncSession,
     job_model: JobModel,
-    run: Run,
+    context: _SubmittedJobContext,
 ) -> None:
+    run = context.run
     if run.run_spec.merged_profile.instances is not None:
         logger.debug("%s: failed to use specified instances", fmt(job_model))
-        await _terminate_submitted_job(
-            session=session,
-            job_model=job_model,
-            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-            message="Failed to use specified instances",
-        )
-        return
-
-    if run.run_spec.merged_profile.fleets is not None:
+        message = "Failed to use specified instances"
+    elif run.run_spec.merged_profile.fleets is not None:
         logger.debug("%s: failed to use specified fleets", fmt(job_model))
-        await _terminate_submitted_job(
-            session=session,
-            job_model=job_model,
-            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-            message="Failed to use specified fleets",
-        )
-        return
-
-    logger.debug("%s: no fleet found", fmt(job_model))
-    await _terminate_submitted_job(
-        session=session,
-        job_model=job_model,
-        reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
-        message=(
+        message = "Failed to use specified fleets"
+    else:
+        logger.debug("%s: no fleet found", fmt(job_model))
+        message = (
             "No matching fleet found. Possible reasons: "
             "https://dstack.ai/docs/guides/troubleshooting/#no-fleets"
-        ),
+        )
+    await _handle_no_capacity(
+        session=session,
+        job_model=job_model,
+        context=context,
+        message=message,
+    )
+
+
+async def _handle_no_capacity(
+    session: AsyncSession,
+    job_model: JobModel,
+    context: _SubmittedJobContext,
+    message: Optional[str],
+    can_preempt: bool = True,
+) -> None:
+    """
+    Keeps the job waiting, preempting runs if that makes it fit, or fails it with no capacity.
+    Pass `can_preempt=False` while holding fleet or instance locks: preempting takes run locks.
+    """
+    if not await _can_wait_for_capacity(session=session, context=context):
+        await _terminate_submitted_job(
+            session=session,
+            job_model=job_model,
+            reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            message=message,
+        )
+        return
+    wait_reason = message or "No capacity"
+    preemption_plan = None
+    if can_preempt and _can_preempt(context):
+        held_instance_ids = load_held_instance_ids(job_model.held_instance_ids)
+        if len(held_instance_ids) > 0 and await has_stopping_jobs_on_instances(
+            session=session, instance_ids=held_instance_ids
+        ):
+            # As kube-scheduler does, do not plan again while runs on the held instances stop:
+            # e.g. detaching volumes hide a held instance, so the job would preempt more runs.
+            wait_reason = job_model.wait_reason or wait_reason
+        else:
+            preemption_plan = await plan_preemption(
+                session=session,
+                project=context.project,
+                run_model=context.run_model,
+                run_spec=context.run.run_spec,
+                job=context.job,
+                nodes=len(context.jobs_to_provision),
+            )
+            job_model.held_instance_ids = None
+            if preemption_plan is not None:
+                job_model.held_instance_ids = dump_held_instance_ids(preemption_plan.instance_ids)
+                wait_reason = preemption_plan.wait_reason or wait_reason
+    logger.debug("%s: waiting for capacity: %s", fmt(job_model), wait_reason)
+    if job_model.wait_reason is None:
+        events.emit(
+            session,
+            f"Job is waiting for capacity in the queue. Reason: {wait_reason}",
+            actor=events.SystemActor(),
+            targets=[events.Target.from_model(job_model)],
+        )
+    job_model.wait_reason = wait_reason
+    if preemption_plan is not None and preemption_plan.run_ids_to_preempt:
+        logger.info("%s: preempting runs %s", fmt(job_model), preemption_plan.run_names_to_preempt)
+        await preempt_runs(
+            session=session,
+            project=context.project,
+            run_ids=preemption_plan.run_ids_to_preempt,
+            preemptor_run_name=context.run_model.run_name,
+        )
+    await _mark_job_processed(session=session, job_model=job_model)
+
+
+async def _can_wait_for_capacity(session: AsyncSession, context: _SubmittedJobContext) -> bool:
+    """
+    Only the master job of a task waits: while its `retry` covers `no-capacity`, or after its
+    run was preempted. Other jobs fail, so that a run does not hold some nodes while it waits.
+    """
+    if not is_queued_run_spec(context.run.run_spec) or context.job_model.job_num != 0:
+        return False
+    retry = context.job.job_spec.retry
+    if retry is None and context.job_model.submission_num == 0:
+        return False
+    last_provisioned_job_model = await get_last_provisioned_job_model(
+        session=session,
+        run_id=context.job_model.run_id,
+        replica_num=context.job_model.replica_num,
+        job_num=context.job_model.job_num,
+    )
+    if is_back_in_queue_after_preemption(context.run_model, last_provisioned_job_model):
+        return True
+    if retry is None:
+        return False
+    retry_started_at = get_retry_started_at(
+        retry=retry,
+        retry_event=RetryEvent.NO_CAPACITY,
+        run_model=context.run_model,
+        last_provisioned_job_model=last_provisioned_job_model,
+    )
+    return retry_started_at is not None and (
+        get_current_datetime() - retry_started_at <= timedelta(seconds=retry.duration)
+    )
+
+
+def _can_preempt(context: _SubmittedJobContext) -> bool:
+    """A run that is one node group without network volumes or `instances`."""
+    return (
+        context.run.run_spec.merged_profile.instances is None
+        and len(context.jobs_to_provision) == len(context.replica_jobs)
+        and not any(isinstance(v, VolumeMountPoint) for v in context.job.job_spec.volumes or [])
     )
 
 
@@ -1080,6 +1329,7 @@ async def _lock_targeted_instance_offers_for_assignment(
         exclude_not_available=True,
         fleet_id=assignment.fleet_id,
         lock_instances=True,
+        run_model=context.run_model,
     )
     instance_ids = sorted(instance.id for instance, _ in instance_offers)
     if not instance_ids or not is_db_sqlite():
@@ -1100,6 +1350,7 @@ async def _lock_targeted_instance_offers_for_assignment(
         fleet_id=assignment.fleet_id,
         instance_ids=instance_ids,
         lock_instances=True,
+        run_model=context.run_model,
     )
 
 
@@ -1244,6 +1495,65 @@ def _get_current_reusable_instance_offers(
     )
 
 
+def _select_node_group_instance_offers(
+    context: _SubmittedJobContext,
+    fleet_model: FleetModel,
+    master_instance_offer: tuple[InstanceModel, InstanceOfferWithAvailability],
+) -> list[tuple[Job, InstanceModel, InstanceOfferWithAvailability]]:
+    """Picks a different instance for each job, the job's own first, until a job has none."""
+    master_instance, _ = master_instance_offer
+    master_job_provisioning_data = get_instance_provisioning_data(master_instance)
+    job_instance_offers = [(context.job, *master_instance_offer)]
+    taken_instance_ids = {master_instance.id}
+    for job in context.jobs_to_provision:
+        if job.job_spec.job_num == context.job.job_spec.job_num:
+            continue
+        instance_offers = get_instance_offers_in_fleet(
+            fleet_model=fleet_model,
+            run_spec=context.run.run_spec,
+            job=job,
+            master_job_provisioning_data=master_job_provisioning_data,
+            exclude_not_available=True,
+        )
+        instance_offer = next(
+            (o for o in instance_offers if o[0].id not in taken_instance_ids),
+            None,
+        )
+        if instance_offer is None:
+            break
+        taken_instance_ids.add(instance_offer[0].id)
+        job_instance_offers.append((job, *instance_offer))
+    return job_instance_offers
+
+
+async def _load_node_group_job_models(
+    session: AsyncSession, context: _SubmittedJobContext
+) -> Optional[dict[int, JobModel]]:
+    """
+    Returns `None` if a job no longer waits for an instance. The jobs need no locks: the fetcher
+    skips jobs that wait for the master job, and `RunPipeline` locks all jobs of the run or none.
+    """
+    job_model_ids = [
+        job.job_submissions[-1].id
+        for job in context.jobs_to_provision
+        if job.job_spec.job_num != context.job.job_spec.job_num
+    ]
+    res = await session.execute(
+        select(JobModel)
+        .where(
+            JobModel.id.in_(job_model_ids),
+            JobModel.status == JobStatus.SUBMITTED,
+            JobModel.waiting_master_job == True,
+            JobModel.instance_assigned == False,
+        )
+        .execution_options(populate_existing=True)
+    )
+    job_models = res.scalars().all()
+    if len(job_models) != len(job_model_ids):
+        return None
+    return {job_model.job_num: job_model for job_model in job_models}
+
+
 def _assign_instance_to_job(
     session: AsyncSession,
     job_model: JobModel,
@@ -1253,6 +1563,8 @@ def _assign_instance_to_job(
 ) -> None:
     job_model.fleet_id = instance_model.fleet_id
     job_model.instance_assigned = True
+    job_model.wait_reason = None
+    job_model.held_instance_ids = None
     job_model.instance = instance_model
     job_model.used_instance_id = instance_model.id
     job_model.job_provisioning_data = instance_model.job_provisioning_data
@@ -1562,10 +1874,7 @@ def _get_new_capacity_failure_message(
     attempts: _NewCapacityAttempts,
 ) -> str:
     if attempts.total == 0:
-        return (
-            f"No offers matching the run requirements in fleet {fleet_name!r}."
-            f"\nSee {_PROVISIONING_TROUBLESHOOTING_URL}"
-        )
+        return _get_no_offers_message(fleet_name=fleet_name)
     if attempts.tried == 0:
         return (
             f"None of the {attempts.total} offers in fleet {fleet_name!r} could be tried:"
@@ -1580,6 +1889,13 @@ def _get_new_capacity_failure_message(
     if attempts.errors:
         message += f"\nErrors: {_format_offer_errors(attempts.errors)}."
     return f"{message}\nSee {_PROVISIONING_TROUBLESHOOTING_URL}"
+
+
+def _get_no_offers_message(fleet_name: str) -> str:
+    return (
+        f"No offers matching the run requirements in fleet {fleet_name!r}."
+        f"\nSee {_PROVISIONING_TROUBLESHOOTING_URL}"
+    )
 
 
 def _format_offer_errors(errors: list[_OfferAttemptError]) -> str:
@@ -2816,6 +3132,7 @@ async def _terminate_submitted_job(
     job_model.termination_reason = reason
     if message is not None:
         job_model.termination_reason_message = message
+    job_model.wait_reason = None
     switch_job_status(session, job_model, JobStatus.TERMINATING)
     await _mark_job_processed(session=session, job_model=job_model)
 

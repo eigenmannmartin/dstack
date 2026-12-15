@@ -129,6 +129,7 @@ export const ROUTES = {
 
     RUNS: {
         LIST: '/runs',
+        QUEUE: '/runs/queue',
         LAUNCH: '/runs/launch',
         CREATE_DEV_ENV: '/runs/launch/template',
     },

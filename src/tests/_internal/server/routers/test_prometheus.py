@@ -8,7 +8,10 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dstack._internal.core.models.backends.base import BackendType
-from dstack._internal.core.models.configurations import DevEnvironmentConfiguration
+from dstack._internal.core.models.configurations import (
+    DevEnvironmentConfiguration,
+    TaskConfiguration,
+)
 from dstack._internal.core.models.runs import (
     JobProvisioningData,
     JobRuntimeData,
@@ -317,11 +320,48 @@ class TestGetPrometheusMetrics:
             # TYPE FIELD_2 counter
             FIELD_2{{gpu="0",dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="run-1",dstack_run_id="{job_1_1.run_id}",dstack_job_name="run-1-0-0",dstack_job_id="{job_1_1.id}",dstack_job_num="0",dstack_replica_num="0",dstack_run_type="dev-environment",dstack_backend="aws",dstack_gpu="V4"}} 337325.0 1395066363000
             FIELD_2{{gpu="1",dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="run-1",dstack_run_id="{job_1_1.run_id}",dstack_job_name="run-1-0-0",dstack_job_id="{job_1_1.id}",dstack_job_num="0",dstack_replica_num="0",dstack_run_type="dev-environment",dstack_backend="aws",dstack_gpu="V4"}} 987169.0 1395066363010
+            # HELP dstack_queue_runs Number of task runs in the project queue
+            # TYPE dstack_queue_runs gauge
+            dstack_queue_runs{{dstack_project_name="project-1"}} 0.0
+            dstack_queue_runs{{dstack_project_name="project-2"}} 0.0
         """)
             + "\n"
             + BASE_CLIENT_METRICS.decode().strip()
         )
         assert response.text.strip() == expected
+
+    async def test_returns_queue_metrics(self, session: AsyncSession, client: AsyncClient):
+        user = await create_user(session=session, name="test-user", global_role=GlobalRole.USER)
+        project = await _create_project(session, "project-1", user)
+        task = TaskConfiguration(commands=["echo"])
+        submitted_at = FAKE_NOW - timedelta(minutes=10)
+        waiting_run = await _create_run(
+            session, "waiting", project, user, RunStatus.SUBMITTED, submitted_at, task
+        )
+        # A scheduled run waits since it was triggered, not since it was submitted.
+        pending_run = await _create_run(
+            session, "pending", project, user, RunStatus.PENDING, submitted_at, task
+        )
+        pending_run.next_triggered_at = FAKE_NOW - timedelta(minutes=5)
+        await session.commit()
+        # Runs that are not in the queue are not counted
+        await _create_run(session, "running", project, user, RunStatus.RUNNING, configuration=task)
+
+        response = await client.get("/metrics")
+
+        assert response.status_code == 200
+        queue_metrics = "\n".join(
+            line for line in response.text.splitlines() if "dstack_queue_" in line
+        )
+        expected = dedent(f"""\
+            # HELP dstack_queue_runs Number of task runs in the project queue
+            # TYPE dstack_queue_runs gauge
+            dstack_queue_runs{{dstack_project_name="project-1"}} 2.0
+            # HELP dstack_queue_run_wait_seconds Seconds since the queued run was submitted or, if scheduled, triggered
+            # TYPE dstack_queue_run_wait_seconds gauge
+            dstack_queue_run_wait_seconds{{dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="waiting",dstack_run_id="{waiting_run.id}"}} 600.0
+            dstack_queue_run_wait_seconds{{dstack_project_name="project-1",dstack_user_name="test-user",dstack_run_name="pending",dstack_run_id="{pending_run.id}"}} 300.0""")
+        assert queue_metrics == expected
 
     @patch("prometheus_client.generate_latest", lambda: BASE_CLIENT_METRICS)
     async def test_returns_empty_response_if_no_runs(self, client: AsyncClient):
@@ -371,10 +411,14 @@ async def _create_run(
     user: UserModel,
     status: RunStatus,
     submitted_at: datetime = FAKE_NOW,
+    configuration: Optional[TaskConfiguration] = None,
 ) -> RunModel:
     repo = await create_repo(session=session, project_id=project.id, repo_name=f"{run_name}-repo")
-    configuration = DevEnvironmentConfiguration(ide="vscode")
-    run_spec = get_run_spec(run_name=run_name, repo_id=repo.name, configuration=configuration)
+    run_spec = get_run_spec(
+        run_name=run_name,
+        repo_id=repo.name,
+        configuration=configuration or DevEnvironmentConfiguration(ide="vscode"),
+    )
     return await create_run(
         session=session,
         project=project,

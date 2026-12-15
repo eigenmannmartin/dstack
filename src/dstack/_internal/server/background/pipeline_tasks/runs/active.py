@@ -4,9 +4,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
-from sqlalchemy import select
-from sqlalchemy.orm import load_only
-
 from dstack._internal.core.errors import ServerError
 from dstack._internal.core.models.configurations import ServiceConfiguration
 from dstack._internal.core.models.profiles import RetryEvent, StopCriteria
@@ -24,7 +21,6 @@ from dstack._internal.server.background.pipeline_tasks.runs.common import (
     build_scale_up_job_models,
     compute_desired_replica_counts,
 )
-from dstack._internal.server.db import get_session_ctx
 from dstack._internal.server.models import JobModel, RunModel
 from dstack._internal.server.services.jobs import (
     get_job_spec,
@@ -42,6 +38,11 @@ from dstack._internal.server.services.runs.replicas import (
     get_group_rollout_state,
     has_out_of_date_replicas,
     job_belongs_to_group,
+)
+from dstack._internal.server.services.runs.retry import (
+    get_retry_started_at,
+    is_back_in_queue_after_preemption,
+    load_last_provisioned_job_model,
 )
 from dstack._internal.utils.common import get_current_datetime
 from dstack._internal.utils.logging import get_logger
@@ -231,6 +232,10 @@ async def _analyze_active_run_replica(
             continue
 
         if _job_needs_retry_evaluation(job_model):
+            if await _failed_with_no_capacity_after_preemption(run_model, job_model):
+                # Preempted runs wait in the queue regardless of `retry`.
+                needs_retry = True
+                continue
             current_duration = await _should_retry_job(run_model, job_model)
             if current_duration is None:
                 contributed_statuses.add(RunStatus.FAILED)
@@ -304,6 +309,23 @@ def _job_needs_retry_evaluation(job_model: JobModel) -> bool:
     )
 
 
+async def _failed_with_no_capacity_after_preemption(
+    run_model: RunModel, job_model: JobModel
+) -> bool:
+    """E.g. if no offer could be provisioned after the run went back to the queue."""
+    if (
+        job_model.termination_reason is None
+        or job_model.termination_reason.to_retry_event() != RetryEvent.NO_CAPACITY
+    ):
+        return False
+    last_provisioned_job_model = await load_last_provisioned_job_model(
+        run_id=job_model.run_id,
+        replica_num=job_model.replica_num,
+        job_num=job_model.job_num,
+    )
+    return is_back_in_queue_after_preemption(run_model, last_provisioned_job_model)
+
+
 async def _should_retry_job(
     run_model: RunModel,
     job_model: JobModel,
@@ -316,59 +338,22 @@ async def _should_retry_job(
     provisioned submission for that job.
     """
     job_spec = get_job_spec(job_model)
-    if job_spec.retry is None:
+    if job_spec.retry is None or job_model.termination_reason is None:
         return None
-
-    last_provisioned = await _load_last_provisioned_job(
+    last_provisioned_job_model = await load_last_provisioned_job_model(
         run_id=job_model.run_id,
         replica_num=job_model.replica_num,
         job_num=job_model.job_num,
     )
-
-    if (
-        job_model.termination_reason is not None
-        and job_model.termination_reason.to_retry_event() == RetryEvent.NO_CAPACITY
-        and last_provisioned is None
-        and RetryEvent.NO_CAPACITY in job_spec.retry.on_events
-    ):
-        retry_started_at = run_model.submitted_at
-        if run_model.next_triggered_at is not None:
-            # Scheduled runs keep `next_triggered_at` pointing to the current trigger time while
-            # retrying. Retryable failures go back to PENDING directly, and the terminating worker
-            # advances `next_triggered_at` only when the current execution is over.
-            retry_started_at = run_model.next_triggered_at
-        return get_current_datetime() - retry_started_at
-
-    if (
-        job_model.termination_reason is not None
-        and job_model.termination_reason.to_retry_event() in job_spec.retry.on_events
-        and last_provisioned is not None
-    ):
-        return get_current_datetime() - last_provisioned.last_processed_at
-
-    return None
-
-
-async def _load_last_provisioned_job(
-    run_id: uuid.UUID,
-    replica_num: int,
-    job_num: int,
-) -> Optional[JobModel]:
-    """Load the last submission with provisioning data for a single (replica_num, job_num)."""
-    async with get_session_ctx() as session:
-        res = await session.execute(
-            select(JobModel)
-            .where(
-                JobModel.run_id == run_id,
-                JobModel.replica_num == replica_num,
-                JobModel.job_num == job_num,
-                JobModel.job_provisioning_data.is_not(None),
-            )
-            .order_by(JobModel.submission_num.desc())
-            .limit(1)
-            .options(load_only(JobModel.last_processed_at))
-        )
-        return res.scalar_one_or_none()
+    retry_started_at = get_retry_started_at(
+        retry=job_spec.retry,
+        retry_event=job_model.termination_reason.to_retry_event(),
+        run_model=run_model,
+        last_provisioned_job_model=last_provisioned_job_model,
+    )
+    if retry_started_at is None:
+        return None
+    return get_current_datetime() - retry_started_at
 
 
 def _is_retry_duration_exceeded(job_model: JobModel, current_duration: timedelta) -> bool:

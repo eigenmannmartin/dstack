@@ -390,7 +390,7 @@ async def select_instances_by_selectors(
     selectors: Sequence[InstanceSelector],
     *,
     fleets: Optional[Sequence[Union[EntityReference, str]]] = None,
-    detaching_instance_ids: Optional[Sequence[uuid.UUID]] = None,
+    excluded_instance_ids: Optional[Sequence[uuid.UUID]] = None,
     fleet_id: Optional[uuid.UUID] = None,
     instance_ids: Optional[Sequence[uuid.UUID]] = None,
     lock_instances: bool = False,
@@ -410,8 +410,8 @@ async def select_instances_by_selectors(
         FleetModel.deleted == False,
         InstanceModel.deleted == False,
     ]
-    if detaching_instance_ids is not None:
-        filters.append(InstanceModel.id.not_in(detaching_instance_ids))
+    if excluded_instance_ids is not None:
+        filters.append(InstanceModel.id.not_in(excluded_instance_ids))
     if fleet_id is not None:
         filters.append(InstanceModel.fleet_id == fleet_id)
     if instance_ids is not None:
@@ -697,6 +697,7 @@ def get_shared_instances_with_offers(
     idle_only: bool = False,
     multinode: bool = False,
     volumes: Optional[List[List[Volume]]] = None,
+    include_busy_for_multinode: bool = False,
 ) -> list[tuple[InstanceModel, InstanceOfferWithAvailability]]:
     instances_with_offers: list[tuple[InstanceModel, InstanceOfferWithAvailability]] = []
     offer_matcher = OfferMatcher(requirements)
@@ -710,7 +711,7 @@ def get_shared_instances_with_offers(
     for instance in filtered_instances:
         if idle_only and instance.status not in [InstanceStatus.IDLE, InstanceStatus.BUSY]:
             continue
-        if multinode and instance.busy_blocks > 0:
+        if multinode and instance.busy_blocks > 0 and not include_busy_for_multinode:
             continue
         offer = get_instance_offer(instance)
         if offer is None:

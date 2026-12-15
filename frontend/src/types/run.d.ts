@@ -252,6 +252,7 @@ declare interface IJobSpec {
     max_duration?: number;
     working_dir: string;
     probes?: IJobProbe[];
+    retry?: { on_events: string[]; duration: number } | null;
 }
 
 declare interface IGpu {
@@ -382,6 +383,12 @@ declare interface IRun {
     service: IRunService | null;
     status_message?: string | null;
     next_triggered_at?: string | null;
+}
+
+declare interface IQueuedRun {
+    position: number;
+    run: IRun;
+    wait_reason?: string | null;
 }
 
 declare interface IMetricsItem {

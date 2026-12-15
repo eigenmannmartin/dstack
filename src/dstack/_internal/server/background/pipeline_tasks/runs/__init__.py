@@ -609,6 +609,11 @@ async def _apply_active_result(
         job_update_rows = _build_active_job_update_rows(
             job_id_to_update_map=result.job_id_to_update_map,
             unlock_job_ids=context.locked_job_ids,
+            waiting_job_ids={
+                j.id
+                for j in run_model.jobs
+                if j.status == JobStatus.SUBMITTED and j.wait_reason is not None
+            },
         )
         if job_update_rows:
             resolve_now_placeholders(job_update_rows, now=now)
@@ -695,6 +700,7 @@ class _ActiveRunJobUpdateRow(active.ActiveRunJobUpdateMap, total=False):
 def _build_active_job_update_rows(
     job_id_to_update_map: dict[uuid.UUID, active.ActiveRunJobUpdateMap],
     unlock_job_ids: set[uuid.UUID],
+    waiting_job_ids: set[uuid.UUID],
 ) -> list[_ActiveRunJobUpdateRow]:
     job_update_rows = []
     for job_id in sorted(job_id_to_update_map.keys() | unlock_job_ids):
@@ -705,7 +711,10 @@ def _build_active_job_update_rows(
                 update_row[key] = value
         if job_id in unlock_job_ids:
             set_unlock_update_map_fields(update_row)
-        set_processed_update_map_fields(update_row)
+        if job_id not in waiting_job_ids or "status" in update_row:
+            # Only `JobSubmittedPipeline` moves `last_processed_at` of a waiting job, since it sets
+            # when the job is re-checked, unless the job leaves the queue.
+            set_processed_update_map_fields(update_row)
         job_update_rows.append(update_row)
     return job_update_rows
 
@@ -910,12 +919,16 @@ async def _apply_terminating_result(
             .where(
                 RunModel.id == item.id,
                 RunModel.lock_token == item.lock_token,
+                # `stop_runs` may change the reason while the run is processed, e.g. when
+                # the user stops a preempted run, which would otherwise be resubmitted.
+                RunModel.termination_reason == context.run_model.termination_reason,
             )
             .values(**result.run_update_map)
             .returning(RunModel.id)
         )
         updated_run_ids = list(res.scalars().all())
         if len(updated_run_ids) == 0:
+            # If only the reason changed, the run is processed again once its lock expires.
             # The only side-effects are runner stop signal and service deregistration,
             # and they are idempotent, so no need for cleanup.
             log_lock_token_changed_after_processing(logger, item)

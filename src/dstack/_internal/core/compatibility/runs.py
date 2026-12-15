@@ -96,6 +96,8 @@ def get_run_spec_excludes(run_spec: RunSpec) -> IncludeExcludeStrDictType:
         if run_spec.configuration.nodes is None:
             # Omit nodes when unset so old servers never see null (pre-hetero nodes was int=1).
             configuration_excludes["nodes"] = True
+        if run_spec.configuration.preemptible is None:
+            configuration_excludes["preemptible"] = True
     elif isinstance(run_spec.configuration, ServiceConfiguration):
         if run_spec.configuration.groups is None:
             # Servers before 0.21.3 have no service `groups` and reject it as an extra field.

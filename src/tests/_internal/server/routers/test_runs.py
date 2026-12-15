@@ -1,6 +1,6 @@
 import copy
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple, Union
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
@@ -5293,3 +5293,94 @@ class TestSubmitService:
                 }
             ]
         }
+
+
+class TestListQueuedRuns:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    async def test_returns_403_if_not_project_member(
+        self, test_db, session: AsyncSession, client: AsyncClient
+    ):
+        user = await create_user(session=session, global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=user)
+        response = await client.post(
+            f"/api/project/{project.name}/runs/list_queue",
+            headers=get_auth_headers(user.token),
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
+    async def test_lists_waiting_tasks_by_priority_then_submission(
+        self, test_db, session: AsyncSession, client: AsyncClient
+    ):
+        user = await create_user(session=session, global_role=GlobalRole.USER)
+        project = await create_project(session=session, owner=user)
+        await add_project_member(
+            session=session, project=project, user=user, project_role=ProjectRole.USER
+        )
+        repo = await create_repo(session=session, project_id=project.id)
+        submitted_at = datetime(2023, 1, 2, 3, 4, tzinfo=timezone.utc)
+
+        async def create_task_run(
+            run_name: str,
+            status: RunStatus,
+            priority: int = 0,
+            submitted_after: timedelta = timedelta(),
+            next_triggered_at: Optional[datetime] = None,
+        ) -> RunModel:
+            return await create_run(
+                session=session,
+                project=project,
+                repo=repo,
+                user=user,
+                run_name=run_name,
+                status=status,
+                run_spec=get_run_spec(
+                    repo_id=repo.name,
+                    run_name=run_name,
+                    configuration=TaskConfiguration(commands=["echo"]),
+                ),
+                submitted_at=submitted_at + submitted_after,
+                priority=priority,
+                next_triggered_at=next_triggered_at,
+            )
+
+        waiting_run = await create_task_run(
+            "waiting", RunStatus.SUBMITTED, submitted_after=timedelta(minutes=1)
+        )
+        await create_job(session=session, run=waiting_run, wait_reason="Fleet is at capacity")
+        await create_task_run("pending", RunStatus.PENDING)
+        await create_task_run(
+            "high-priority", RunStatus.SUBMITTED, priority=50, submitted_after=timedelta(hours=1)
+        )
+        # A scheduled run created long ago enters the queue when it is triggered.
+        await create_task_run(
+            "triggered",
+            RunStatus.SUBMITTED,
+            submitted_after=-timedelta(days=30),
+            next_triggered_at=submitted_at + timedelta(minutes=2),
+        )
+        await create_task_run(
+            "scheduled",
+            RunStatus.PENDING,
+            next_triggered_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        await create_task_run("running", RunStatus.RUNNING)
+        await create_run(session=session, project=project, repo=repo, user=user, run_name="dev")
+
+        response = await client.post(
+            f"/api/project/{project.name}/runs/list_queue",
+            headers=get_auth_headers(user.token),
+        )
+
+        assert response.status_code == 200, response.json()
+        assert [
+            (r["position"], r["run"]["run_spec"]["run_name"], r["wait_reason"])
+            for r in response.json()
+        ] == [
+            (1, "high-priority", None),
+            (2, "pending", None),
+            (3, "waiting", "Fleet is at capacity"),
+            (4, "triggered", None),
+        ]

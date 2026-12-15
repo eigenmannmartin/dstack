@@ -553,6 +553,15 @@ class JobModel(PipelineModelMixin, BaseModel):
         EnumAsString(JobTerminationReason, 100)
     )
     termination_reason_message: Mapped[Optional[str]] = mapped_column(Text)
+    wait_reason: Mapped[Optional[str]] = mapped_column(Text)
+    """`wait_reason` says why a submitted job of a queued task waits for capacity, not failing.
+    Cleared when the job is assigned, fails to start, or finds capacity that is locked for now.
+    A stopped waiting job keeps it.
+    """
+    held_instance_ids: Mapped[Optional[str]] = mapped_column(Text)
+    """`held_instance_ids` is a JSON list of instances, one for each node, that a waiting job
+    holds after preempting runs on them. Runs behind it and other projects cannot use them.
+    """
     disconnected_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime)
     """`disconnected_at` stores the first time connectivity issues were seen with the instance.
     It resets every time connectivity is restored.

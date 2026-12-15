@@ -41,6 +41,12 @@ class RunMetrics:
             labelnames=["project_name", "run_type"],
         )
 
+        self._preempted_runs_total = Counter(
+            "dstack_preempted_runs_total",
+            "Number of runs preempted for runs ahead of them in the queue",
+            labelnames=["project_name", "run_type"],
+        )
+
     def log_submit_to_provision_duration(
         self, duration_seconds: float, project_name: str, run_type: str
     ):
@@ -50,6 +56,9 @@ class RunMetrics:
 
     def increment_pending_runs(self, project_name: str, run_type: str):
         self._pending_runs_total.labels(project_name=project_name, run_type=run_type).inc()
+
+    def increment_preempted_runs(self, project_name: str, run_type: str):
+        self._preempted_runs_total.labels(project_name=project_name, run_type=run_type).inc()
 
 
 run_metrics = RunMetrics()

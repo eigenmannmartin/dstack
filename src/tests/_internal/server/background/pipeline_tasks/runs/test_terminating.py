@@ -187,6 +187,98 @@ class TestRunTerminatingWorker:
         assert run.lock_expires_at is None
         assert run.lock_owner is None
 
+    @pytest.mark.parametrize("scheduled", [False, True])
+    async def test_requeues_preempted_run_when_all_jobs_are_finished(
+        self, test_db, session: AsyncSession, worker: RunWorker, scheduled: bool
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        run_spec = get_run_spec(
+            repo_id=repo.name,
+            configuration=TaskConfiguration(
+                schedule=Schedule(cron="15 * * * *") if scheduled else None,
+                commands=["echo Hi!"],
+                preemptible=True,
+            ),
+        )
+        submitted_at = datetime(2023, 1, 2, 3, 4, tzinfo=timezone.utc)
+        # A scheduled run keeps the current trigger time while it runs.
+        next_triggered_at = datetime(2023, 1, 3, 3, 15, tzinfo=timezone.utc) if scheduled else None
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            fleet=fleet,
+            run_spec=run_spec,
+            status=RunStatus.TERMINATING,
+            termination_reason=RunTerminationReason.PREEMPTED,
+            submitted_at=submitted_at,
+            next_triggered_at=next_triggered_at,
+            resubmission_attempt=1,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.TERMINATED,
+            termination_reason=JobTerminationReason.PREEMPTED,
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        # Resubmitted at once, without waiting for the next trigger,
+        # and keeps its place in the queue.
+        assert run.status == RunStatus.PENDING
+        assert run.resubmission_attempt == 0
+        assert run.next_triggered_at == next_triggered_at
+        assert run.submitted_at == submitted_at
+        assert run.fleet_id is None
+
+    async def test_does_not_requeue_preempted_run_stopped_while_processed(
+        self, test_db, session: AsyncSession, worker: RunWorker
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            status=RunStatus.TERMINATING,
+            termination_reason=RunTerminationReason.PREEMPTED,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.TERMINATED,
+            termination_reason=JobTerminationReason.PREEMPTED,
+        )
+        lock_run(run)
+        await session.commit()
+        original_process_terminating_run = process_terminating_run
+
+        async def stop_run(context) -> TerminatingResult:
+            # What `stop_runs` does, regardless of the pipeline lock.
+            run.termination_reason = RunTerminationReason.STOPPED_BY_USER
+            await session.commit()
+            return await original_process_terminating_run(context)
+
+        with patch(
+            "dstack._internal.server.background.pipeline_tasks.runs.terminating.process_terminating_run",
+            new=AsyncMock(side_effect=stop_run),
+        ):
+            await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == RunStatus.TERMINATING
+        assert run.termination_reason == RunTerminationReason.STOPPED_BY_USER
+
     @time_machine.travel(datetime(2023, 1, 2, 3, 10, tzinfo=timezone.utc), tick=False)
     async def test_reschedules_scheduled_run_and_clears_fleet(
         self, test_db, session: AsyncSession, worker: RunWorker

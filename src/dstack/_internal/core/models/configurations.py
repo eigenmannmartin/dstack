@@ -858,6 +858,17 @@ class TaskConfigurationParams(CoreModel):
         Optional[int],
         Field(description="The number of nodes for homogeneous multi-node tasks", ge=1),
     ] = None
+    preemptible: Annotated[
+        Optional[bool],
+        Field(
+            description=(
+                "Whether tasks that wait in the queue ahead of this task can stop it to take"
+                " its instances. The stopped task goes back to the queue."
+                " Not related to spot instances, see `spot_policy` for those."
+                " Defaults to `false`"
+            )
+        ),
+    ] = None
     groups: Annotated[
         Optional[List[NodeGroup]],
         Field(

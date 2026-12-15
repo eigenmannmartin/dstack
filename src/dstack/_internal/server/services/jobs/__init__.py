@@ -615,6 +615,8 @@ def _get_job_mount_point_attached_volume(
 
 
 def _get_job_status_message(job_model: JobModel) -> str:
+    if job_model.status == JobStatus.SUBMITTED and job_model.wait_reason is not None:
+        return "waiting"
     if job_model.status == JobStatus.DONE:
         return "exited (0)"
     elif job_model.status == JobStatus.FAILED:
@@ -642,6 +644,8 @@ def _get_job_status_message(job_model: JobModel) -> str:
             return "stopped"
         elif job_model.termination_reason == JobTerminationReason.ABORTED_BY_USER:
             return "aborted"
+        elif job_model.termination_reason == JobTerminationReason.PREEMPTED:
+            return "preempted"
     return job_model.status.value
 
 

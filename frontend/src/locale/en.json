@@ -90,7 +90,8 @@
         "instances": "Instances",
         "offers": "Offers",
         "events": "Events",
-        "presets": "Presets"
+        "presets": "Presets",
+        "queue": "Queue"
     },
 
     "backend": {
@@ -499,6 +500,15 @@
     },
     "runs": {
         "launch_button": "Launch",
+        "queue": {
+            "title": "Queue",
+            "description": "Tasks that wait to start in the project, in the order dstack tries to start them: by priority, then by the time they were submitted or, if scheduled, last triggered.",
+            "retry": "Retry",
+            "wait_reason": "Reason",
+            "select_project": "Select a project",
+            "empty_message_title": "No queued tasks",
+            "empty_message_text": "Submitted tasks wait here until they start."
+        },
         "launch_page": {
             "title": "Launch",
             "select_project": "Select a project to see how to launch a run.",
