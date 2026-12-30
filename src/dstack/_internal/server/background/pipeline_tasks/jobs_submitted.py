@@ -165,6 +165,7 @@ from dstack._internal.server.services.runs.priority import (
 from dstack._internal.server.services.runs.queue import (
     RUN_QUEUED_AT,
     dump_held_instance_ids,
+    get_held_instance_ids,
     is_queued_run_spec,
     load_held_instance_ids,
 )
@@ -1551,6 +1552,10 @@ async def _lock_fleet_and_get_kept_blocks(
         exit_stack=exit_stack,
         session=session,
         fleet_id=fleet_id,
+        # As at selection, blocks are not kept on instances held for runs the job cannot pass.
+        excluded_instance_ids=await get_held_instance_ids(
+            session=session, project_id=context.project.id, run_model=context.run_model
+        ),
     )
     if fleet_model is None:
         return None
@@ -1566,8 +1571,9 @@ async def _lock_fleet_with_instances(
     exit_stack: AsyncExitStack,
     session: AsyncSession,
     fleet_id: uuid.UUID,
+    excluded_instance_ids: Sequence[uuid.UUID] = (),
 ) -> Optional[FleetModel]:
-    """Lock a fleet and load its non-deleted instances.
+    """Lock a fleet and load its non-deleted instances, except `excluded_instance_ids`.
 
     Returns the fleet model with instances loaded, or None if the fleet
     cannot be locked (e.g. it is gone, deleted, or already locked by another pipeline).
@@ -1578,7 +1584,14 @@ async def _lock_fleet_with_instances(
             FleetModel.id == fleet_id,
             FleetModel.deleted == False,
         )
-        .options(selectinload(FleetModel.instances.and_(InstanceModel.deleted == False)))
+        .options(
+            selectinload(
+                FleetModel.instances.and_(
+                    InstanceModel.deleted == False,
+                    InstanceModel.id.not_in(excluded_instance_ids),
+                )
+            )
+        )
         .execution_options(populate_existing=True)
         .with_for_update(skip_locked=True, key_share=True)
     )
@@ -1600,7 +1613,14 @@ async def _lock_fleet_with_instances(
             FleetModel.id == fleet_id,
             FleetModel.deleted == False,
         )
-        .options(selectinload(FleetModel.instances.and_(InstanceModel.deleted == False)))
+        .options(
+            selectinload(
+                FleetModel.instances.and_(
+                    InstanceModel.deleted == False,
+                    InstanceModel.id.not_in(excluded_instance_ids),
+                )
+            )
+        )
         .execution_options(populate_existing=True)
     )
     return res.scalars().unique().one_or_none()

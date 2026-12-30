@@ -4476,6 +4476,64 @@ class TestJobSubmittedWorkerPreemptsRuns:
         assert job.held_instance_ids is None
         assert job.wait_reason is None
 
+    async def test_preempts_runs_instead_of_holding_instance_kept_for_run_with_higher_priority(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
+        idle_instance, busy_instance = await _create_instances(
+            session=session, fleet=fleet, busy_blocks=[0, 1]
+        )
+        await _create_task(session, project, repo, user, "vip", _minutes_ago(1), priority=10)
+        small_run, _ = await _create_task(
+            session, project, repo, user, "small", _minutes_ago(5), busy_instance, preemptible=True
+        )
+        _, [job] = await _create_task(
+            session, project, repo, user, "run", _minutes_ago(2), priority=5
+        )
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert not job.instance_assigned
+        assert job.held_instance_ids == json.dumps([str(busy_instance.id)])
+        await session.refresh(small_run)
+        assert small_run.status == RunStatus.TERMINATING
+
+    async def test_does_not_take_instance_kept_for_run_that_cannot_use_held_instance(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        instances = [
+            await create_instance(
+                session=session,
+                project=project,
+                fleet=fleet,
+                status=InstanceStatus.IDLE,
+                name=f"instance-{price}",
+                instance_num=price,
+                price=price,
+            )
+            for price in range(4)
+        ]
+        _, [holder_job] = await _create_task(
+            session, project, repo, user, "holder", _minutes_ago(3), priority=10
+        )
+        holder_job.held_instance_ids = json.dumps([str(instances[1].id)])
+        await _create_task(session, project, repo, user, "vip", _minutes_ago(2), priority=5)
+        _, [job] = await _create_task(session, project, repo, user, "run", _minutes_ago(1))
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        # "holder" keeps the cheapest instance, and "vip" the cheapest one it can use.
+        job = await _get_job(session, job.id)
+        assert job.instance_id == instances[3].id
+
 
 def _minutes_ago(minutes: int) -> datetime:
     return get_current_datetime() - timedelta(minutes=minutes)

@@ -39,6 +39,7 @@ from dstack._internal.server.services.runs.plan import (
     get_run_candidate_fleet_models_filters,
     select_run_candidate_fleet_models_with_filters,
 )
+from dstack._internal.server.services.runs.priority import get_blocks_kept_for_runs_before
 from dstack._internal.server.services.runs.queue import get_queue_key
 from dstack._internal.server.services.runs.retry import get_last_provisioned_job_model
 
@@ -79,6 +80,7 @@ async def plan_preemption(
     """
     Returns the instances to hold and the runs to preempt so that `nodes` jobs like `job` fit, or
     `None`. Only uses existing instances in the run's candidate fleets of its own project.
+    Idle blocks kept for runs with a higher priority are not free.
     """
     fleet_filters, instance_filters = await get_run_candidate_fleet_models_filters(
         session=session,
@@ -114,6 +116,9 @@ async def plan_preemption(
             instance_offers_by_fleet.append(instance_offers)
     if len(instance_offers_by_fleet) == 0:
         return None
+    kept_blocks = await get_blocks_kept_for_runs_before(
+        session=session, fleet_models=fleet_models, run_model=run_model
+    )
 
     res = await session.execute(
         select(JobModel, RunModel)
@@ -171,6 +176,7 @@ async def plan_preemption(
             _get_instance_capacity(
                 instance=instance,
                 needed_blocks=offer.blocks,
+                kept_blocks=kept_blocks.blocks.get(instance.id, 0),
                 job_models=[j for j in job_models if j.instance_id == instance.id],
                 run_models_by_id=run_models_by_id,
                 candidates_by_run_id=candidates_by_run_id,
@@ -376,6 +382,7 @@ async def _get_waiting_since(session: AsyncSession, run_model: RunModel, job: Jo
 def _get_instance_capacity(
     instance: InstanceModel,
     needed_blocks: int,
+    kept_blocks: int,
     job_models: list[JobModel],
     run_models_by_id: dict[uuid.UUID, RunModel],
     candidates_by_run_id: dict[uuid.UUID, _Candidate],
@@ -384,7 +391,7 @@ def _get_instance_capacity(
     capacity = _InstanceCapacity(
         instance_id=instance.id,
         needed_blocks=needed_blocks,
-        free_blocks=max(total_blocks - instance.busy_blocks, 0),
+        free_blocks=max(total_blocks - instance.busy_blocks - kept_blocks, 0),
     )
     jpd = get_instance_provisioning_data(instance)
     if jpd is None or not jpd.dockerized:
