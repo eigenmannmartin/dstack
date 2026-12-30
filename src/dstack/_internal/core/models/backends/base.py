@@ -43,6 +43,7 @@ class BackendType(str, enum.Enum):
     DAYTONA = "daytona"
     DIGITALOCEAN = "digitalocean"
     DSTACK = "dstack"
+    FEDERATED = "federated"
     GCP = "gcp"
     HOTAISLE = "hotaisle"
     JARVISLABS = "jarvislabs"

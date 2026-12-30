@@ -35,6 +35,7 @@ from dstack._internal.core.backends.dstack.models import (
     DstackBackendConfig,
     DstackBaseBackendConfig,
 )
+from dstack._internal.core.backends.federated.models import FederatedBackendConfig
 from dstack._internal.core.backends.gcp.models import (
     GCPBackendConfig,
     GCPBackendConfigWithCreds,
@@ -132,6 +133,7 @@ AnyBackendConfigWithoutCreds = Union[
     VerdaBackendConfig,
     VultrBackendConfig,
     SlurmBackendConfig,
+    FederatedBackendConfig,
     DstackBackendConfig,
     DstackBaseBackendConfig,
 ]
@@ -163,6 +165,7 @@ AnyBackendConfigWithCreds = Union[
     VastAIBackendConfigWithCreds,
     VultrBackendConfigWithCreds,
     SlurmBackendConfigWithCreds,
+    FederatedBackendConfig,
     DstackBackendConfig,
 ]
 
@@ -210,6 +213,7 @@ AnyBackendFileConfigWithCreds = Union[
     VastAIBackendConfigWithCreds,
     VultrBackendConfigWithCreds,
     SlurmBackendFileConfigWithCreds,
+    FederatedBackendConfig,
 ]
 
 

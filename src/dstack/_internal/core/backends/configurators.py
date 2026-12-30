@@ -71,6 +71,13 @@ except ImportError:
     pass
 
 try:
+    from dstack._internal.core.backends.federated.configurator import FederatedConfigurator
+
+    _CONFIGURATOR_CLASSES.append(FederatedConfigurator)
+except ImportError:
+    pass
+
+try:
     from dstack._internal.core.backends.gcp.configurator import GCPConfigurator
 
     _CONFIGURATOR_CLASSES.append(GCPConfigurator)
