@@ -89,10 +89,10 @@ class DstackRichHandler(RichHandler):
                     record.asctime = formatter.formatTime(record, formatter.datefmt)
                 message = formatter.formatMessage(record)
 
-        if show_path:
-            message = self.prepend_path(message, record)
-        setattr(record, "markup", True)
+        # Markup only with `extra={"markup": True}`: messages can have any text, e.g. of a job
         message_renderable = self.render_message(record, message)
+        if show_path:
+            message_renderable = self.prepend_path(message_renderable, record)
         level = self.get_level_text(record)
         time_format = None if self.formatter is None else self.formatter.datefmt
         log_time = datetime.fromtimestamp(record.created)
@@ -124,8 +124,7 @@ class DstackRichHandler(RichHandler):
             path = path + f":{record.lineno}"
             if self.enable_link_path and record.pathname:
                 path = path + "[/link]"
-        message = f"[log.path]{path}[/] " + message
-        return message
+        return self.highlighter(Text.from_markup(f"[log.path]{path}[/] ")) + message
 
 
 class MultiItemStatus:

@@ -167,11 +167,13 @@ async def lifespan(app: FastAPI):
                         logger.info(
                             f"Initialized the default configuration at [link=file://{server_config_file_path}]{server_config_dir}[/link]",
                             {"show_path": False},
+                            extra={"markup": True},
                         )
                     else:
                         logger.info(
                             f"Applying [link=file://{server_config_file_path}]{server_config_dir}[/link]...",
                             {"show_path": False},
+                            extra={"markup": True},
                         )
                         await server_config_manager.apply_config(session=session, owner=admin)
                 await session.commit()

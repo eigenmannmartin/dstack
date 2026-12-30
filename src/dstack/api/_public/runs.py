@@ -81,7 +81,7 @@ class Run(ABC):
         self._ssh_attach: Optional[BaseSSHAttach] = None
         if ssh_identity_file is not None:
             logger.warning(
-                "[code]ssh_identity_file[/code] in [code]Run[/code] is deprecated and ignored; will be removed"
+                "`ssh_identity_file` in `Run` is deprecated and ignored; will be removed"
                 " since 0.19.40"
             )
 
@@ -285,7 +285,7 @@ class Run(ABC):
                 ssh_identity_file = user_key.private_key_path
             else:
                 if config_manager.dstack_key_path.exists():
-                    logger.debug(f"Using legacy [code]{config_manager.dstack_key_path}[/code].")
+                    logger.debug(f"Using legacy `{config_manager.dstack_key_path}`.")
                     ssh_identity_file = config_manager.dstack_key_path
                 else:
                     raise ConfigurationError(
