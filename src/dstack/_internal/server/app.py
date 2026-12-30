@@ -28,6 +28,7 @@ from dstack._internal.server.routers import (
     backends,
     events,
     exports,
+    federation,
     files,
     fleets,
     gateways,
@@ -51,6 +52,7 @@ from dstack._internal.server.routers import (
 )
 from dstack._internal.server.services import prometheus as prometheus_service
 from dstack._internal.server.services.config import ServerConfigManager
+from dstack._internal.server.services.federation.site import run_site
 from dstack._internal.server.services.gateways import gateway_connections_pool
 from dstack._internal.server.services.jobs.server_connection import job_server_connections_pool
 from dstack._internal.server.services.locking import advisory_lock_ctx
@@ -218,7 +220,9 @@ async def lifespan(app: FastAPI):
     )
     for func in _ON_STARTUP_HOOKS:
         await func(app)
+    federation_site = asyncio.create_task(run_site())
     yield
+    federation_site.cancel()
     PROBES_SCHEDULER.shutdown(wait=False)
     if pipeline_manager is not None:
         pipeline_manager.shutdown()
@@ -290,6 +294,7 @@ def register_routes(app: FastAPI, statics_package: Optional[str] = "dstack._inte
     app.include_router(exports.project_router)
     app.include_router(imports.project_router)
     app.include_router(sshproxy.router)
+    app.router.routes.append(federation.route)
     app.include_router(public_keys.router)
 
     @app.exception_handler(ForbiddenError)

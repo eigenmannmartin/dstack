@@ -146,6 +146,10 @@ SERVER_KEEP_SHIM_TASKS = os.getenv("DSTACK_SERVER_KEEP_SHIM_TASKS") is not None
 
 DEFAULT_PROJECT_NAME = "main"
 
+# Connect this server to a hub as a site. A proof of concept, see contributing/FEDERATION.md
+FEDERATION_HUB_URL = environ.get("DSTACK_SERVER_FEDERATION_HUB_URL") or None
+FEDERATION_SITE_TOKEN = environ.get("DSTACK_SERVER_FEDERATION_SITE_TOKEN", default="")
+
 SENTRY_DSN = os.getenv("DSTACK_SENTRY_DSN")
 SENTRY_TRACES_SAMPLE_RATE = float(os.getenv("DSTACK_SENTRY_TRACES_SAMPLE_RATE", 0.1))
 SENTRY_TRACES_BACKGROUND_SAMPLE_RATE = float(

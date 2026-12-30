@@ -1,0 +1,103 @@
+"""The hub's end of the connections to its sites, see `contributing/FEDERATION.md`."""
+
+import asyncio
+import hashlib
+from contextlib import suppress
+from hmac import compare_digest
+from itertools import count
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from dstack._internal.core.backends.federated.link import (
+    AnyCall,
+    Request,
+    Response,
+    dump_message,
+    site_links,
+)
+from dstack._internal.core.backends.federated.models import FederatedBackendConfig
+from dstack._internal.core.errors import ComputeError, SkipOffer
+from dstack._internal.core.models.backends.base import BackendType
+from dstack._internal.core.models.common import validate_json_extra_ignore
+from dstack._internal.server.db import get_session_ctx
+from dstack._internal.server.models import BackendModel, ProjectModel
+
+AUTHORIZATION_CHECK_INTERVAL = 60
+
+
+async def is_authorized(project_id: UUID, token: str) -> bool:
+    """Tells whether the token is that of the project's site."""
+    async with get_session_ctx() as session:
+        res = await session.execute(
+            select(BackendModel.config)
+            .join(BackendModel.project)
+            .where(
+                ProjectModel.id == project_id,
+                ProjectModel.deleted == False,
+                BackendModel.type == BackendType.FEDERATED,
+            )
+        )
+        config_json = res.scalar()
+    if config_json is None or not token:
+        return False
+    config = validate_json_extra_ignore(FederatedBackendConfig, config_json)
+    return compare_digest(config.token_hash, hashlib.sha256(token.encode()).hexdigest())
+
+
+async def serve_site(websocket: WebSocket, project_id: UUID, token: str) -> None:
+    """Runs until the site disconnects, connects anew, or is no longer authorized."""
+    link = site_links[project_id] = HubLink(websocket)
+    try:
+        while site_links.get(project_id) is link and await is_authorized(project_id, token):
+            with suppress(TimeoutError):
+                async with asyncio.timeout(AUTHORIZATION_CHECK_INTERVAL):
+                    await link.receive_answers()
+        await websocket.close()
+    except (WebSocketDisconnect, RuntimeError):
+        pass  # Starlette raises either once the connection is closed
+    finally:
+        link.cancel_calls()
+        if site_links.get(project_id) is link:
+            del site_links[project_id]
+
+
+class HubLink:
+    def __init__(self, websocket: WebSocket) -> None:
+        self._websocket = websocket
+        self._loop = asyncio.get_running_loop()
+        self._ids = count()
+        self._answers: dict[int, asyncio.Future[Response]] = {}
+
+    async def receive_answers(self) -> None:
+        while True:
+            message = await self._websocket.receive_text()
+            response = validate_json_extra_ignore(Response, message)
+            answer = self._answers.get(response.id)
+            # Missing or cancelled if the call has timed out in the meantime
+            if answer is not None and not answer.done():
+                answer.set_result(response)
+
+    def cancel_calls(self) -> None:
+        for answer in self._answers.values():
+            answer.cancel()
+
+    def call(self, call: AnyCall, timeout: float) -> Any:
+        return asyncio.run_coroutine_threadsafe(self._call(call, timeout), self._loop).result()
+
+    async def _call(self, call: AnyCall, timeout: float) -> Any:
+        request = Request(id=next(self._ids), call=call)
+        answer = self._answers[request.id] = self._loop.create_future()
+        try:
+            async with asyncio.timeout(timeout):
+                await self._websocket.send_text(dump_message(request))
+                response = await answer
+        except (TimeoutError, WebSocketDisconnect, RuntimeError, asyncio.CancelledError) as e:
+            raise ComputeError(f"The site did not answer: {type(e).__name__}") from e
+        finally:
+            del self._answers[request.id]
+        if response.error is not None:
+            raise (SkipOffer if response.skip_offer else ComputeError)(response.error)
+        return response.result
