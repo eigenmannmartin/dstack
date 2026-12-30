@@ -194,6 +194,29 @@ telemetry, and more.
 
     [^1]: For `dstack_gpu_*` metrics only.
 
+### Queue
+
+Queue metrics describe the tasks in the [queue](../concepts/tasks.md#queue) of each project.
+
+=== "Metrics"
+
+    | Name                            | Type      | Description                                                                                     | Examples     |
+    |---------------------------------|-----------|-------------------------------------------------------------------------------------------------|--------------|
+    | `dstack_queue_runs`             | *gauge*   | Number of tasks in the project queue                                                            | `3.0`, `0.0` |
+    | `dstack_queue_run_wait_seconds` | *gauge*   | Seconds since the task was submitted or, if scheduled, last triggered                           | `734.5`      |
+    | `dstack_preempted_runs_total`   | *counter* | Number of preempted runs per server replica, with only the labels `project_name` and `run_type` | `2.0`        |
+
+=== "Labels"
+
+    | Label                  | Type     | Description  | Examples                               |
+    |------------------------|----------|:-------------|----------------------------------------|
+    | `dstack_project_name`  | *string* | Project name | `main`                                 |
+    | `dstack_user_name`[^2] | *string* | User name    | `alice`                                |
+    | `dstack_run_name`[^2]  | *string* | Run name     | `trl-sft`                              |
+    | `dstack_run_id`[^2]    | *string* | Run ID       | `51e837bf-fae9-4a37-ac9c-85c005606c22` |
+
+    [^2]: For `dstack_queue_run_wait_seconds` only.
+
 ### Server health metrics
 
 To monitor the health of the `dstack` server itself (HTTP requests, DB queries, process

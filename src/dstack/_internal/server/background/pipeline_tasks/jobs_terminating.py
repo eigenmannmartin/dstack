@@ -79,6 +79,7 @@ from dstack._internal.server.services.pipelines import PipelineHinterProtocol
 from dstack._internal.server.services.runner import client
 from dstack._internal.server.services.runner.ssh import runner_ssh_tunnel
 from dstack._internal.server.services.runs import get_run_spec
+from dstack._internal.server.services.runs.queue import wake_jobs_waiting_for_capacity
 from dstack._internal.server.services.ssh_connections.errors import PeerConnectionError
 from dstack._internal.server.services.ssh_targets.containers import JobOwner
 from dstack._internal.server.services.ssh_targets.pool import get_ssh_connection_pool
@@ -317,6 +318,14 @@ class JobTerminatingWorker(Worker[JobTerminatingPipelineItem]):
             and result.instance_update_map.get("status") == InstanceStatus.TERMINATING
         ):
             self._pipeline_hinter.hint_fetch(InstanceModel.__name__)
+        if "instance_id" in result.job_update_map or result.detached_volumes:
+            async with get_session_ctx() as session:
+                await wake_jobs_waiting_for_capacity(
+                    session=session,
+                    project_id=job_model.project_id,
+                )
+                await session.commit()
+            self._pipeline_hinter.hint_fetch(JobModel.__name__)
         if result.sync_gateway_replicas:
             self._pipeline_hinter.hint_fetch(GatewayReplicaModel.__name__)
         # TODO: Hint RunPipeline to quickly move run to TERMINATED.

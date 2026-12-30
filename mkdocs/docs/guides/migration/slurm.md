@@ -424,7 +424,7 @@ Both systems support core scheduling features and efficient resource utilization
 | **Queueing** | Automatic via `sbatch`; managed through partitions | Set `on_events` to `[no-capacity]` under `retry` configuration |
 | **Usage quotas** | Set via `sacctmgr` command per user/account/QOS | Not supported |
 | **Backfill scheduling** | Enabled via `SchedulerType=sched/backfill` in `slurm.conf` | Not supported |
-| **Preemption** | Configured via `PreemptType` in `slurm.conf` (QOS or partition-based) | Not supported |
+| **Preemption** | Configured via `PreemptType` in `slurm.conf` (QOS or partition-based) | Opt-in per task with [`preemptible`](../../concepts/tasks.md#preemption): waiting tasks stop such tasks behind them in their project's queue |
 | **Topology-aware scheduling** | Configured via `topology.conf` (InfiniBand switches, interconnects) | Not supported |
 
 ### Slurm
@@ -538,7 +538,7 @@ When scheduling multi-node jobs, Slurm prioritizes nodes connected to the same s
 
 #### Priority and retry policy
 
-However, `dstack` supports prioritization (integer, no multi-factor or pre-emption) and queueing jobs.
+However, `dstack` supports prioritization (integer, no multi-factor) and queueing jobs.
 
 <div editor-title=".dstack.yml">
 
@@ -570,7 +570,7 @@ max_duration: 2h
 </div>
 
 By default, the `retry` policy is not set, which means run fails immediately if no capacity is available.
-While a run is retrying on `no-capacity`, idle instances that match its requirements are not given to runs with lower [priority](../../concepts/tasks.md#priority).
+While a run is waiting or retrying on `no-capacity`, idle instances that match its requirements are not given to runs with lower [priority](../../concepts/tasks.md#priority).
 
 #### Scheduled runs
 

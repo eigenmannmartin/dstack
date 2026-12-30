@@ -168,8 +168,13 @@ class TestRunPendingWorker:
         assert new_job.replica_num == old_job.replica_num
         assert new_job.submission_num == old_job.submission_num + 1
 
+    @pytest.mark.parametrize("held_for_run_with_lower_priority", [False, True])
     async def test_resubmits_retrying_run_before_delay_when_instance_is_released(
-        self, test_db, session: AsyncSession, worker: RunWorker
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: RunWorker,
+        held_for_run_with_lower_priority: bool,
     ) -> None:
         project = await create_project(session=session)
         user = await create_user(session=session)
@@ -186,6 +191,7 @@ class TestRunPendingWorker:
             repo=repo,
             user=user,
             status=RunStatus.PENDING,
+            priority=50,
             resubmission_attempt=1,
         )
         await create_job(
@@ -196,6 +202,12 @@ class TestRunPendingWorker:
             submitted_at=get_current_datetime() - timedelta(seconds=10),
             last_processed_at=get_current_datetime(),
         )
+        if held_for_run_with_lower_priority:
+            holder = await create_run(
+                session=session, project=project, repo=repo, user=user, run_name="holder"
+            )
+            holder_job = await create_job(session=session, run=holder)
+            holder_job.held_instance_ids = json.dumps([str(instance.id)])
         lock_run(run)
         await session.commit()
 

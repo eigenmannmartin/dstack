@@ -5,7 +5,7 @@ from packaging.version import Version
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dstack._internal.core.errors import ResourceNotExistsError
-from dstack._internal.core.models.runs import Run, RunPlan
+from dstack._internal.core.models.runs import QueuedRun, Run, RunPlan
 from dstack._internal.server.compatibility.runs import (
     is_run_plan_for_offers_only,
     patch_run,
@@ -223,3 +223,20 @@ async def delete_runs(
     """
     user, project = user_project
     await runs.delete_runs(session=session, user=user, project=project, runs_names=body.runs_names)
+
+
+@project_router.post("/list_queue", response_model=List[QueuedRun], summary="List queued runs")
+async def list_queued_runs(
+    session: AsyncSession = Depends(get_session),
+    user_project: Tuple[UserModel, ProjectModel] = Depends(ProjectMember()),
+    client_version: Optional[Version] = Depends(get_client_version),
+):
+    """
+    Returns the task runs of the project that wait in the queue, in the order in which they get
+    capacity: submitted runs that wait for capacity and pending runs that wait to be resubmitted.
+    """
+    _, project = user_project
+    queued_runs = await runs.list_queued_runs(session=session, project=project)
+    for queued_run in queued_runs:
+        patch_run(queued_run.run, client_version)
+    return CustomJSONResponse(queued_runs)

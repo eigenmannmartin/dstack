@@ -346,10 +346,55 @@ priority: 50
 </div>
 
 `dstack` tries to provision runs with higher priority first.
-While a run is retrying on `no-capacity`, runs with lower priority are not given the idle
-instances, or idle `blocks` of instances, that the retrying run could use itself: those with
+While a run waits or retries on `no-capacity`, runs with lower priority are not given the idle
+instances, or idle `blocks` of instances, that the run could use itself: those with
 the `resources` it requests, among the fleets and instances it may use (`fleets`, `instances`).
 Runs with lower priority can still use all other idle instances and provision new instances.
+
+#### Queue
+
+If the task's `retry` includes `no-capacity`, the task waits in the project's queue instead of failing
+when none of its fleets has an idle instance for it and none can add one, e.g. an SSH fleet or a fleet
+at its `nodes` maximum. While it waits, the run shows the `waiting` status, and it fails if the retry
+`duration` passes. If a fleet can add instances but provisioning them fails, the task is retried according
+to its `retry` policy and the run shows the `retrying` status.
+
+The queue is ordered by `priority`, then by submission time or, for a scheduled task, the time it was last
+triggered. A task that cannot start does not block the tasks behind it with the same `priority`, and
+the tasks with a lower `priority` can still use the idle instances it cannot use itself.
+To move a waiting task, change its `priority` and run `dstack apply` again. The `Queue` page in the UI
+shows the queue of each project.
+
+A multi-node task takes idle instances for all of its nodes at once. If there are not enough and its fleet
+cannot add the missing ones, it waits without taking any; otherwise, the missing ones are provisioned.
+With node `groups`, each group takes its instances at once, and with network volumes or `instances`,
+the nodes take instances one by one. In both cases, only the first group or node waits, and the
+others fail to start if there is no capacity for them.
+
+#### Preemption
+
+Set [`preemptible`](../reference/dstack.yml/task.md#preemptible) to `true` to let waiting tasks ahead in the
+queue stop the task and take its instances, e.g. so that small tasks with the same `priority` can use idle
+instances while a multi-node task waits for enough of them.
+
+A waiting task preempts `preemptible` tasks of the same project that have a lower `priority`, or the same
+`priority` and a later submission. It preempts as few tasks as it needs, the lowest `priority` and the latest
+submitted first, and holds their instances while they stop, so that the tasks behind it cannot take them.
+A preempted task is stopped as with `dstack stop`, within its `stop_duration`. It goes back to the queue,
+keeps its place, and waits there whatever its `retry` policy.
+
+??? info "Limitations"
+    - A task only preempts other tasks if its fleets cannot add the instances it needs
+      or have no offers for them.
+    - Tasks with node `groups`, network volumes, or `instances` do not preempt other tasks.
+    - Tasks on fleets imported from other projects are not preempted.
+    - A task does not preempt other tasks to free capacity that is kept for a run with a higher
+      [`priority`](#priority).
+    - A task that ran before and is back in the queue, e.g. after it was preempted, only preempts tasks
+      with a lower `priority` or submitted after it came back.
+    - `preemptible` is not related to spot instances.
+
+The queue length, wait times, and preemptions are exported as [Prometheus metrics](metrics.md#queue).
 
 ## Ports
 

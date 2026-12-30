@@ -40,7 +40,8 @@ A run can spawn one or multiple jobs, depending on the configuration. A task tha
 - STEP 4: If the run is `TERMINATING`, `RunPipeline` marks active jobs as `TERMINATING` and assigns the corresponding `JobTerminationReason`.
 - STEP 5: Once all jobs are finished, the terminating phase of `RunPipeline` either:
   - assigns the final run status (`TERMINATED`, `DONE`, or `FAILED`), or
-  - for scheduled runs that were not stopped or aborted by the user, returns the run to `PENDING` and computes a new `next_triggered_at`.
+  - for scheduled runs that were not stopped or aborted by the user, returns the run to `PENDING` and computes a new `next_triggered_at`, or
+  - for preempted runs (`PREEMPTED`), returns the run to `PENDING` (see [Preemption](#preemption)).
 
 ### Services
 
@@ -60,6 +61,8 @@ Services' run lifecycle has some modifications:
 - The configuration enables `retry`.
 - The job termination reason is covered by `retry.on_events`.
 - The `retry.duration` is not exceeded.
+
+A preempted run waits in the queue whatever its `retry` (see [Preemption](#preemption)).
 
 ## Job's Lifecycle
 
@@ -89,3 +92,22 @@ Services' jobs lifecycle has some modifications:
 - During STEP 3, once the primary job of a replica is `RUNNING` and ready to receive traffic, `JobRunningPipeline` registers that replica on the gateway. If the gateway is not accessible, the job fails with a gateway-related termination reason.
 - During STEP 4, `JobRunningPipeline` also creates readiness gates: server-side conditions that must be opened, in addition to the probes passing, before the replica is `ready`. A worker replica behind an SMG router, or behind a Dynamo router if its group sets `worker`, gets the `dstack.ai/routable` gate, which `ServiceRouterWorkerSyncPipeline` opens once every running router replica routes requests to the worker. SMG routers list the workers that are ready. Dynamo frontends report the state of each worker in their metrics, and the pipeline reads each worker's ID from its own metrics, served on the service port since the configurator sets `DYN_SYSTEM_PORT`. A Dynamo worker that a frontend excludes because its model configuration differs from the current workers' gets its gate opened too, since the frontend routes requests to it only once they are gone. A gate is never closed again. Rolling deployment and scale-down count a replica as receiving requests only once it is `ready`, so a new worker counts only once the router routes requests to it.
 - During STEP 5, `JobTerminatingPipeline` does not stop the replica until every running gateway replica has unregistered it, so that requests stop arriving first. Gateway replicas unregister replicas that are no longer `RUNNING` when they sync, and the pipeline asks them to sync right away. The wait is capped at a minute, since a gateway replica that cannot be reached never unregisters anything. Aborted jobs are not waited for. The in-server proxy stops routing requests to a replica as soon as it is no longer `RUNNING`, so it needs no wait.
+
+## Task queue
+
+The tasks of a project wait for capacity in a queue (`services/runs/queue.py`). Keep these invariants, which span several pipelines:
+
+- The order is `QUEUE_ORDER_BY`: `priority` descending, then `RUN_QUEUED_AT` (the submission time, or the last trigger time of a scheduled run), then id. It is computed, not stored, so a `priority` change applies at once. It is best effort: a job that cannot be assigned does not block the jobs behind it, except that `services/runs/priority.py` keeps the idle blocks it could use from runs with a lower priority.
+- Only the master job (`job_num == 0`) of a task waits (`_can_wait_for_capacity`): it stays `SUBMITTED` with `JobModel.wait_reason` set instead of failing with no capacity. Failures to provision new capacity keep the regular retry.
+- When the master job of a node group takes idle instances for all jobs of the group at once (`assign_node_group`), the other jobs keep `waiting_master_job` and take no locks of their own: the fetcher skips them, and `RunPipeline` locks either all jobs of a run or none.
+- A waiting job is re-checked 30 seconds after its `last_processed_at`, so only `JobSubmittedPipeline` moves it: `RunPipeline` locks and unlocks waiting jobs without touching it. Code that frees capacity (an instance released, volumes detached) calls `wake_jobs_waiting_for_capacity` in a separate transaction.
+
+### Preemption
+
+A waiting task stops `preemptible` tasks behind it to take their instances (`services/runs/preemption.py`), after kube-scheduler preemption and Kueue's `LowerOrNewerEqualPriority` policy.
+
+- Only a master job whose run is one node group without network volumes or `instances` preempts (`_can_preempt`), and only on existing instances of its own project's candidate fleets: if a fleet can add instances and its backends have offers, the job provisions them (`_select_assignment` checks offers first).
+- A run can be preempted if it is a task of the same project with `preemptible: true`, behind the preemptor in the queue, with a lower priority or a current submission newer than the time the preemptor started waiting. The last condition stops chains: a run back in the queue does not preempt same-priority runs that started before it came back.
+- `plan_preemption` picks runs from the least important (lowest priority, then newest submission) until all nodes fit, then spares the most important ones it does not need. The blocks of stopping jobs count as free, and idle blocks kept for runs with a higher priority do not. Instances drained for such runs (`KeptBlocks.drained_instance_ids`), busy ones included, are skipped: the blocks freed there would be kept too, so preempting would only serve those runs. The job holds the planned instances in `JobModel.held_instance_ids` and does not plan again while jobs on them stop (`has_stopping_jobs_on_instances`).
+- Wherever instances are picked, targeted `instances` included, `get_unusable_instance_ids` must exclude held instances for runs behind the holder and for runs of other projects without a higher priority. Fleet growth checks must still count them (`count_active_instances_by_fleet`). Blocks are kept on all instances, held ones included, at selection, under the fleet lock, and in preemption plans, so that all three agree: a held instance counts toward the fit of a waiting run that cannot pass the hold, as a busy one does, but keeps no blocks for it. Preempting takes run locks, so it never happens while the job holds fleet or instance locks (`can_preempt=False` in `_handle_no_capacity`).
+- `RunPipeline` returns a preempted run to `PENDING` with `resubmission_attempt = 0` and its `submitted_at` kept, so that it keeps its place, and only if its termination reason is still `PREEMPTED`. The run then waits, and its no-capacity failures are retried, whatever its `retry` (`is_back_in_queue_after_preemption`, `_failed_with_no_capacity_after_preemption`).
