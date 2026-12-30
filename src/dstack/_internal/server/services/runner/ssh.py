@@ -2,8 +2,11 @@ import functools
 from collections.abc import Mapping
 from typing import Callable, Concatenate, Optional, ParamSpec, TypeVar
 
+from dstack._internal.core.consts import DSTACK_RUNNER_HTTP_PORT
+from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.runs import JobProvisioningData, JobRuntimeData
 from dstack._internal.server.models import JobModel
+from dstack._internal.server.services.federation.hub import SiteTransport
 from dstack._internal.server.services.runner.client import LocalAddress
 from dstack._internal.server.services.ssh_connections.calls import with_connection
 from dstack._internal.server.services.ssh_connections.connection import SSHMasterConnection
@@ -64,6 +67,10 @@ def runner_ssh_tunnel(
             # The callers may try to establish tunnels even before the instance is fully
             # provisioned, and rely on this being reported as an unreachable peer.
             raise PeerConnectionError("the instance hostname or SSH port is not known yet")
+
+        if job_provisioning_data.backend == BackendType.FEDERATED:
+            transport = SiteTransport(job_provisioning_data)
+            return func({DSTACK_RUNNER_HTTP_PORT: transport}, *args, **kwargs)
 
         spec = get_instance_connection_spec(
             ssh_private_key, job_provisioning_data, job_runtime_data, job

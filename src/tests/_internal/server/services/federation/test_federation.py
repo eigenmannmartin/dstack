@@ -2,12 +2,14 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
+import httpx2
 import pytest
 import pytest_asyncio
 import uvicorn
@@ -19,6 +21,7 @@ from dstack._internal.core.backends.federated import compute as federated_comput
 from dstack._internal.core.backends.federated import link
 from dstack._internal.core.backends.federated.compute import FederatedCompute
 from dstack._internal.core.backends.federated.link import site_links
+from dstack._internal.core.consts import DSTACK_RUNNER_HTTP_PORT
 from dstack._internal.core.errors import ComputeError, SkipOffer
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import RegistryAuth
@@ -40,6 +43,8 @@ from dstack._internal.core.models.runs import (
 from dstack._internal.server import settings
 from dstack._internal.server.main import app
 from dstack._internal.server.services.federation import hub, site
+from dstack._internal.server.services.runner import ssh as runner_ssh
+from dstack._internal.server.services.runner.client import LocalAddress, RunnerClient
 from dstack._internal.server.testing.common import (
     create_backend,
     create_project,
@@ -130,6 +135,28 @@ def slurm() -> Iterator[Mock]:
         yield slurm
 
 
+@pytest.fixture
+def pool() -> Iterator[Mock]:
+    """The site's SSH connections to the jobs, with a runner at the other end."""
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/api/healthcheck"
+        return httpx2.Response(200, json={"service": "dstack-runner", "version": "1.2.3"})
+
+    def make_transport(path: str) -> httpx2.MockTransport:
+        assert path == f"/{DSTACK_RUNNER_HTTP_PORT}"
+        return httpx2.MockTransport(answer)
+
+    pool = Mock()
+    connection = Mock(forwarded_path=lambda forward: Path(f"/{forward.port}"))
+    pool.connection.return_value = nullcontext(connection)
+    with (
+        patch.object(runner_ssh, "get_ssh_connection_pool", return_value=pool),
+        patch.object(site, "make_uds_transport", make_transport),
+    ):
+        yield pool
+
+
 class TestConnectSite:
     @pytest.mark.parametrize("token", [None, "wrong"])
     async def test_answers_like_an_unknown_path_without_valid_token(
@@ -158,7 +185,7 @@ class TestConnectSite:
 
 
 class TestRunJob:
-    async def test_runs_job_at_site(self, compute: FederatedCompute, slurm: Mock):
+    async def test_runs_job_at_site(self, compute: FederatedCompute, slurm: Mock, pool: Mock):
         (offer,) = await _get_offers(compute)
         (site_offer,) = slurm.get_offers.return_value
         assert offer == site_offer.model_copy(update={"backend": BackendType.FEDERATED})
@@ -170,6 +197,11 @@ class TestRunJob:
         assert kwargs["project_ssh_public_key"] == "public key of the site"
         assert "key of the hub" not in str(kwargs)
         assert "10.0.0.1" not in jpd.model_dump_json()
+
+        assert await run_async(_get_runner_version, "key of the hub", jpd, None, None) == "1.2.3"
+        (spec,) = pool.connection.call_args.args
+        assert (spec.target.hostname, spec.target.port) == ("10.0.0.1", 10022)
+        assert spec.identity.content == "private key of the site"
 
         await run_async(compute.terminate_instance, jpd.instance_id, jpd.region, jpd.backend_data)
         slurm.terminate_instance.assert_called_once()
@@ -311,6 +343,11 @@ async def _run_job(
         requirements=REQUIREMENTS,
         extra_authorized_keys=[],
     )
+
+
+@runner_ssh.runner_ssh_tunnel
+def _get_runner_version(addresses: Mapping[int, LocalAddress]) -> str:
+    return RunnerClient.from_address(addresses[DSTACK_RUNNER_HTTP_PORT]).get_version_string()
 
 
 def _get_config(token: str) -> dict[str, Any]:

@@ -5,6 +5,7 @@ import base64
 import hmac
 import logging
 import re
+from collections.abc import Mapping
 from contextlib import suppress
 from functools import partial
 from typing import Any, Union
@@ -22,9 +23,12 @@ from dstack._internal.core.backends.federated.link import (
     Request,
     Response,
     RunJob,
+    RunnerRequest,
+    RunnerResponse,
     SiteInstance,
     dump_message,
 )
+from dstack._internal.core.consts import DSTACK_RUNNER_HTTP_PORT
 from dstack._internal.core.errors import BackendError, ComputeError, SkipOffer
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import validate_json_extra_ignore
@@ -34,8 +38,12 @@ from dstack._internal.server.db import get_session_ctx
 from dstack._internal.server.models import ProjectModel
 from dstack._internal.server.services.backends.cache import lease_project_backend_by_type
 from dstack._internal.server.services.projects import get_project_model_by_name
+from dstack._internal.server.services.runner.client import LocalAddress
+from dstack._internal.server.services.runner.ssh import runner_ssh_tunnel
+from dstack._internal.server.services.ssh_connections.errors import PeerConnectionError
 from dstack._internal.utils.common import run_async
 from dstack._internal.utils.docker import validate_image_name
+from dstack._internal.utils.http import HTTPClient, make_uds_transport
 from dstack._internal.utils.logging import get_logger
 from dstack._internal.utils.tls import get_default_ssl_context
 
@@ -102,6 +110,8 @@ async def _handle(call: AnyCall) -> Any:
         project = await get_project_model_by_name(session, settings.DEFAULT_PROJECT_NAME)
     if project is None:
         raise ComputeError("The site has no project `main`")
+    if isinstance(call, RunnerRequest):
+        return await _request_runner(project, call)
     async with lease_project_backend_by_type(project, BackendType.SLURM) as backend:
         if backend is None:
             raise ComputeError("The project `main` of the site has no `slurm` backend")
@@ -140,6 +150,28 @@ async def _run_job(project: ProjectModel, compute: Compute, call: RunJob) -> Sit
     return SiteInstance(
         handle=handle, instance_id=jpd.instance_id, instance_type=jpd.instance_type
     )
+
+
+async def _request_runner(project: ProjectModel, call: RunnerRequest) -> RunnerResponse:
+    jpd = _decrypt(project, call.handle)
+    try:
+        return await run_async(_send_to_runner, project.ssh_private_key, jpd, None, None, call)
+    except PeerConnectionError as e:
+        # Without the details, which have addresses of the site
+        raise ComputeError("The site cannot reach the runner") from e
+
+
+@runner_ssh_tunnel
+def _send_to_runner(addresses: Mapping[int, LocalAddress], call: RunnerRequest) -> RunnerResponse:
+    transport = make_uds_transport(str(addresses[DSTACK_RUNNER_HTTP_PORT]))
+    with HTTPClient(timeout=call.timeout, transport=transport) as client:
+        response = client.request(
+            call.http_method,
+            f"http://localhost{call.path}",
+            content=call.body,
+            headers={"Content-Type": call.content_type} if call.content_type else None,
+        )
+    return RunnerResponse(status=response.status_code, body=response.text)
 
 
 def _decrypt(project: ProjectModel, handle: str) -> JobProvisioningData:

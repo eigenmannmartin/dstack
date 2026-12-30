@@ -1,6 +1,7 @@
 """The hub's end of the connections to its sites, see `contributing/FEDERATION.md`."""
 
 import asyncio
+import base64
 import hashlib
 from contextlib import suppress
 from hmac import compare_digest
@@ -8,13 +9,18 @@ from itertools import count
 from typing import Any
 from uuid import UUID
 
+import httpx2
 from sqlalchemy import select
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from dstack._internal.core.backends.federated.compute import FederatedInstanceBackendData
 from dstack._internal.core.backends.federated.link import (
     AnyCall,
     Request,
     Response,
+    RunnerRequest,
+    RunnerResponse,
+    call_site,
     dump_message,
     site_links,
 )
@@ -22,10 +28,14 @@ from dstack._internal.core.backends.federated.models import FederatedBackendConf
 from dstack._internal.core.errors import ComputeError, SkipOffer
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import validate_json_extra_ignore
+from dstack._internal.core.models.runs import JobProvisioningData
 from dstack._internal.server.db import get_session_ctx
 from dstack._internal.server.models import BackendModel, ProjectModel
+from dstack._internal.server.services.ssh_connections.errors import PeerConnectionError
 
 AUTHORIZATION_CHECK_INTERVAL = 60
+SITE_CONNECT_TIMEOUT = 20
+"""How long a site may take to connect to a job, on top of the runner's time to answer."""
 
 
 async def is_authorized(project_id: UUID, token: str) -> bool:
@@ -101,3 +111,28 @@ class HubLink:
         if response.error is not None:
             raise (SkipOffer if response.skip_offer else ComputeError)(response.error)
         return response.result
+
+
+class SiteTransport(httpx2.BaseTransport):
+    """Has the site of a job make the requests of a `RunnerClient`."""
+
+    def __init__(self, job_provisioning_data: JobProvisioningData) -> None:
+        self._instance = FederatedInstanceBackendData.load(job_provisioning_data.backend_data)
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        timeout = request.extensions["timeout"]["read"]
+        call = RunnerRequest(
+            handle=self._instance.handle,
+            http_method=request.method,
+            path=request.url.raw_path.decode(),
+            content_type=request.headers.get("Content-Type"),
+            body=base64.b64encode(request.read()),
+            timeout=timeout,
+        )
+        try:
+            response = call_site(
+                self._instance.project_id, call, RunnerResponse, timeout + SITE_CONNECT_TIMEOUT
+            )
+        except ComputeError as e:
+            raise PeerConnectionError(f"the request did not get through: {e}") from e
+        return httpx2.Response(response.status, content=response.body)
