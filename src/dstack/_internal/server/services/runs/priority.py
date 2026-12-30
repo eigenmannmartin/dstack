@@ -9,7 +9,7 @@ from the runs' jobs and priorities each time.
 
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
@@ -73,6 +73,9 @@ class KeptBlocks:
     before all these runs were looked at."""
     first_run_model: Optional[RunModel]
     """The first run that blocks are kept for."""
+    drained_instance_ids: set[uuid.UUID] = field(default_factory=set)
+    """The instances that jobs no instance has enough idle blocks for can use. All their idle
+    blocks are kept, including those that become idle later."""
 
 
 async def get_blocks_kept_for_runs_before(
@@ -92,6 +95,7 @@ async def get_blocks_kept_for_runs_before(
     kept_blocks: dict[uuid.UUID, int] = defaultdict(int)
     fleet_ids: set[uuid.UUID] = set()
     first_run_model: Optional[RunModel] = None
+    drained_instance_ids: set[uuid.UUID] = set()
     waiting_runs: list[_RunWaitingForCapacity] = []
     if _have_idle_blocks(fleet_models, kept_blocks):
         waiting_runs = await _load_runs_waiting_for_capacity(
@@ -133,7 +137,7 @@ async def get_blocks_kept_for_runs_before(
             kept_blocks_num = sum(kept_blocks.values())
             for jobs_offers in replicas_jobs_offers:
                 if _jobs_can_fit_into_instances(jobs_offers):
-                    _keep_blocks_for_jobs(kept_blocks, jobs_offers)
+                    _keep_blocks_for_jobs(kept_blocks, jobs_offers, drained_instance_ids)
             if sum(kept_blocks.values()) > kept_blocks_num and first_run_model is None:
                 first_run_model = waiting_run.run_model
     if not _have_idle_blocks(fleet_models, kept_blocks):
@@ -142,6 +146,7 @@ async def get_blocks_kept_for_runs_before(
         blocks=dict(kept_blocks),
         fleet_ids=fleet_ids,
         first_run_model=first_run_model,
+        drained_instance_ids=drained_instance_ids,
     )
 
 
@@ -235,7 +240,7 @@ def _can_get_idle_blocks_in_fleet(
             continue
         fleet_kept_blocks = defaultdict(int, kept_blocks)
         if all(
-            _keep_blocks_for_jobs(fleet_kept_blocks, jobs_offers) == len(jobs_offers)
+            _keep_blocks_for_jobs(fleet_kept_blocks, jobs_offers, set()) == len(jobs_offers)
             for jobs_offers in replicas_jobs_offers
         ):
             return True
@@ -621,10 +626,15 @@ def _jobs_can_fit_into_instances(jobs_offers: _JobsOffers) -> bool:
     return True
 
 
-def _keep_blocks_for_jobs(kept_blocks: dict[uuid.UUID, int], jobs_offers: _JobsOffers) -> int:
+def _keep_blocks_for_jobs(
+    kept_blocks: dict[uuid.UUID, int],
+    jobs_offers: _JobsOffers,
+    drained_instance_ids: set[uuid.UUID],
+) -> int:
     """
     Adds to `kept_blocks` the idle blocks that the jobs can use. A job that no instance
-    has enough idle blocks for keeps the idle blocks of all the instances it can use.
+    has enough idle blocks for keeps the idle blocks of all the instances it can use,
+    and adds them to `drained_instance_ids`.
     Returns the number of jobs that got all the blocks they need.
     """
     jobs_with_blocks = 0
@@ -636,6 +646,7 @@ def _keep_blocks_for_jobs(kept_blocks: dict[uuid.UUID, int], jobs_offers: _JobsO
                 break
         else:
             for instance, _ in job_offers:
+                drained_instance_ids.add(instance.id)
                 idle_blocks = _get_idle_blocks(instance)
                 if idle_blocks > 0:
                     kept_blocks[instance.id] = idle_blocks

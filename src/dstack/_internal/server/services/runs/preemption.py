@@ -80,7 +80,8 @@ async def plan_preemption(
     """
     Returns the instances to hold and the runs to preempt so that `nodes` jobs like `job` fit, or
     `None`. Only uses existing instances in the run's candidate fleets of its own project.
-    Idle blocks kept for runs with a higher priority are not free.
+    Idle blocks kept for runs with a higher priority are not free, and instances drained for
+    them are not used, since the blocks freed there would be kept too.
     """
     fleet_filters, instance_filters = await get_run_candidate_fleet_models_filters(
         session=session,
@@ -93,6 +94,9 @@ async def plan_preemption(
         fleet_filters=fleet_filters,
         instance_filters=instance_filters,
         lock_instances=False,
+    )
+    kept_blocks = await get_blocks_kept_for_runs_before(
+        session=session, fleet_models=fleet_models, run_model=run_model
     )
     instance_offers_by_fleet = []
     for fleet_model in fleet_models:
@@ -111,14 +115,12 @@ async def plan_preemption(
                 include_busy_for_multinode=True,
             )
             if instance.status in [InstanceStatus.IDLE, InstanceStatus.BUSY]
+            and instance.id not in kept_blocks.drained_instance_ids
         ]
         if len(instance_offers) >= nodes:
             instance_offers_by_fleet.append(instance_offers)
     if len(instance_offers_by_fleet) == 0:
         return None
-    kept_blocks = await get_blocks_kept_for_runs_before(
-        session=session, fleet_models=fleet_models, run_model=run_model
-    )
 
     res = await session.execute(
         select(JobModel, RunModel)

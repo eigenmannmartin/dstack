@@ -4476,19 +4476,35 @@ class TestJobSubmittedWorkerPreemptsRuns:
         assert job.held_instance_ids is None
         assert job.wait_reason is None
 
-    async def test_preempts_runs_instead_of_holding_instance_kept_for_run_with_higher_priority(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    @pytest.mark.parametrize(
+        ("vip_cpu", "preempts"),
+        [
+            # "vip" keeps the idle block, so "run" needs the block of "small".
+            pytest.param("1..", True, id="idle-block-kept"),
+            # "vip" can only use the whole instance, so the freed block would be kept for it too.
+            pytest.param("2..", False, id="instance-drained"),
+        ],
+    )
+    async def test_does_not_count_blocks_kept_for_run_with_higher_priority_as_free(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        vip_cpu: str,
+        preempts: bool,
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
         repo = await create_repo(session=session, project_id=project.id)
-        fleet = await _create_ssh_fleet(session=session, project=project, hosts=2)
-        idle_instance, busy_instance = await _create_instances(
-            session=session, fleet=fleet, busy_blocks=[0, 1]
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
+        [instance] = await _create_instances(
+            session=session, fleet=fleet, busy_blocks=[1], total_blocks=2
         )
-        await _create_task(session, project, repo, user, "vip", _minutes_ago(1), priority=10)
         small_run, _ = await _create_task(
-            session, project, repo, user, "small", _minutes_ago(5), busy_instance, preemptible=True
+            session, project, repo, user, "small", _minutes_ago(5), instance, preemptible=True
+        )
+        await _create_task(
+            session, project, repo, user, "vip", _minutes_ago(1), priority=10, cpu=vip_cpu
         )
         _, [job] = await _create_task(
             session, project, repo, user, "run", _minutes_ago(2), priority=5
@@ -4498,9 +4514,9 @@ class TestJobSubmittedWorkerPreemptsRuns:
 
         job = await _get_job(session, job.id)
         assert not job.instance_assigned
-        assert job.held_instance_ids == json.dumps([str(busy_instance.id)])
+        assert job.held_instance_ids == (json.dumps([str(instance.id)]) if preempts else None)
         await session.refresh(small_run)
-        assert small_run.status == RunStatus.TERMINATING
+        assert small_run.status == (RunStatus.TERMINATING if preempts else RunStatus.RUNNING)
 
     async def test_does_not_take_instance_kept_for_run_that_cannot_use_held_instance(
         self, test_db, session: AsyncSession, worker: JobSubmittedWorker

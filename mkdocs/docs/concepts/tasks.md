@@ -388,6 +388,8 @@ keeps its place, and waits there whatever its `retry` policy.
       or have no offers for them.
     - Tasks with node `groups`, network volumes, or `instances` do not preempt other tasks.
     - Tasks on fleets imported from other projects are not preempted.
+    - A task does not preempt other tasks to free capacity that is kept for a run with a higher
+      [`priority`](#priority).
     - A task that ran before and is back in the queue, e.g. after it was preempted, only preempts tasks
       with a lower `priority` or submitted after it came back.
     - `preemptible` is not related to spot instances.
