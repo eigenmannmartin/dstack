@@ -43,6 +43,7 @@ from dstack._internal.core.errors import (
     ResourceNotExistsError,
     ServerClientError,
 )
+from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import ApplyAction, RegistryAuth
 from dstack._internal.core.models.configurations import (
     AnyRunConfiguration,
@@ -269,6 +270,12 @@ class BaseRunConfigurator(
 
                 current_job_submission = run._run.latest_job_submission
                 if run.status in (RunStatus.RUNNING, RunStatus.DONE):
+                    if run.backend == BackendType.FEDERATED:
+                        console.print(
+                            "Cannot attach to a job at a site, detaching..."
+                            f" See its logs with [code]dstack logs {run.name}[/]"
+                        )
+                        return
                     _print_service_urls(run)
                     _print_dev_environment_connection_info(run)
                     bind_address: Optional[str] = getattr(
