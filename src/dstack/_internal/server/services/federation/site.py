@@ -26,17 +26,18 @@ from dstack._internal.core.backends.federated.link import (
     RunnerRequest,
     RunnerResponse,
     SiteInstance,
+    UpdateProvisioningData,
     dump_message,
 )
 from dstack._internal.core.consts import DSTACK_RUNNER_HTTP_PORT
-from dstack._internal.core.errors import BackendError, ComputeError, SkipOffer
+from dstack._internal.core.errors import BackendError, ComputeError
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import validate_json_extra_ignore
 from dstack._internal.core.models.runs import JobProvisioningData
 from dstack._internal.server import settings
 from dstack._internal.server.db import get_session_ctx
 from dstack._internal.server.models import ProjectModel
-from dstack._internal.server.services.backends.cache import lease_project_backend_by_type
+from dstack._internal.server.services.backends.cache import lease_project_backends
 from dstack._internal.server.services.projects import get_project_model_by_name
 from dstack._internal.server.services.runner.client import LocalAddress
 from dstack._internal.server.services.runner.ssh import runner_ssh_tunnel
@@ -52,6 +53,8 @@ logger = get_logger(__name__)
 logging.getLogger("websockets.client").setLevel(logging.INFO)
 
 RECONNECT_DELAY = 5
+BACKENDS = (BackendType.SLURM, BackendType.KUBERNETES)
+"""Others may need more checks in `_run_job()`, or a shim, to which the hub has no access."""
 
 
 async def run_site() -> None:
@@ -97,8 +100,8 @@ async def _answer(connection: ClientConnection, message: Union[str, bytes]) -> N
     try:
         answer = dump_message(Response(id=request.id, result=await _handle(request.call)))
     except BackendError as e:
-        skip_offer = isinstance(e, SkipOffer)
-        answer = dump_message(Response(id=request.id, error=str(e)[:500], skip_offer=skip_offer))
+        error, error_type = str(e)[:500], type(e).__name__
+        answer = dump_message(Response(id=request.id, error=error, error_type=error_type))
     except Exception:
         logger.exception("Failed to answer the hub")
         error = "Unexpected error, see the log of the site"
@@ -114,25 +117,37 @@ async def _handle(call: AnyCall) -> Any:
         raise ComputeError("The site has no project `main`")
     if isinstance(call, RunnerRequest):
         return await _request_runner(project, call)
-    async with lease_project_backend_by_type(project, BackendType.SLURM) as backend:
-        if backend is None:
-            raise ComputeError("The project `main` of the site has no `slurm` backend")
+    async with lease_project_backends(project) as backends:
+        usable_backends = [backend for backend in backends if backend.TYPE in BACKENDS]
+        if len(usable_backends) != 1:
+            raise ComputeError("The site needs one `slurm` or `kubernetes` in its project `main`")
+        backend = usable_backends[0]
         compute = backend.compute()
         if isinstance(call, GetOffers):
             args = (call.requirements, call.full_offers, call.unallocated_resources)
-            # The thread also reads the offers, for which `slurm` may connect to the login node
+            # The thread also reads the offers, for which a backend may connect to the cluster
             return await run_async(lambda: list(compute.get_offers(*args)))
         if isinstance(call, RunJob):
+            call.offer.backend = backend.TYPE  # Was changed to `federated` by the hub
             return await _run_job(project, compute, call)
         jpd = _decrypt(project, call.handle)
+        if isinstance(call, UpdateProvisioningData):
+            keys = (project.ssh_public_key, project.ssh_private_key)
+            await run_async(compute.update_provisioning_data, jpd, *keys)
+            return _get_instance(project, jpd)
         await run_async(compute.terminate_instance, jpd.instance_id, jpd.region, jpd.backend_data)
 
 
 async def _run_job(project: ProjectModel, compute: Compute, call: RunJob) -> SiteInstance:
-    # Both get into the script that the cluster runs, outside of a container
-    if re.fullmatch("[a-z][a-z0-9-]{1,40}", call.run.run_spec.run_name or "") is None:
+    run_spec, job_spec = call.run.run_spec, call.job.job_spec
+    # On Slurm, both get into the script that the cluster runs outside of a container
+    if re.fullmatch("[a-z][a-z0-9-]{1,40}", run_spec.run_name or "") is None:
         raise ComputeError("Invalid run name")
-    validate_image_name(call.job.job_spec.image_name)
+    validate_image_name(job_spec.image_name)
+    # On Kubernetes, these reach the node, and the services that select pods by their labels
+    job_spec.privileged, job_spec.volumes, run_spec.configuration.tags = False, [], None
+    # With their `provider_ref`, a hub that has the same cluster takes the pod for an orphan
+    call.job.job_submissions = []
     jpd = await run_async(
         partial(
             compute.run_job,
@@ -148,9 +163,15 @@ async def _run_job(project: ProjectModel, compute: Compute, call: RunJob) -> Sit
             extra_authorized_keys=[],
         )
     )
-    handle = _get_cipher(project).encrypt(jpd.model_dump_json().encode()).decode()
+    return _get_instance(project, jpd)
+
+
+def _get_instance(project: ProjectModel, jpd: JobProvisioningData) -> SiteInstance:
     return SiteInstance(
-        handle=handle, instance_id=jpd.instance_id, instance_type=jpd.instance_type
+        handle=_get_cipher(project).encrypt(jpd.model_dump_json().encode()).decode(),
+        instance_id=jpd.instance_id,
+        instance_type=jpd.instance_type,
+        is_ready=jpd.hostname is not None,
     )
 
 

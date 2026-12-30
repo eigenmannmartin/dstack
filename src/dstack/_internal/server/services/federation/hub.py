@@ -26,7 +26,7 @@ from dstack._internal.core.backends.federated.link import (
     site_links,
 )
 from dstack._internal.core.backends.federated.models import FederatedBackendConfig
-from dstack._internal.core.errors import ComputeError, SkipOffer
+from dstack._internal.core.errors import ComputeError, ProvisioningError, SkipOffer
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import validate_json_extra_ignore
 from dstack._internal.core.models.runs import JobProvisioningData
@@ -120,7 +120,8 @@ class HubLink:
         finally:
             del self._answers[request.id]
         if response.error is not None:
-            raise (SkipOffer if response.skip_offer else ComputeError)(response.error)
+            error_types = {"SkipOffer": SkipOffer, "ProvisioningError": ProvisioningError}
+            raise error_types.get(response.error_type or "", ComputeError)(response.error)
         return response.result
 
 

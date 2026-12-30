@@ -1,14 +1,14 @@
 # Federation (proof of concept)
 
-Federation lets a `dstack` server (the **hub**) run tasks on a Slurm cluster that it cannot reach,
-e.g. behind a firewall. Another `dstack` server (the **site**) runs next to the cluster, has a
-`slurm` backend, and opens one outbound connection to the hub.
+Federation lets a `dstack` server (the **hub**) run tasks on a Slurm or Kubernetes cluster that it
+cannot reach, e.g. behind a firewall. Another `dstack` server (the **site**) runs next to the
+cluster, has a `slurm` or `kubernetes` backend, and opens one outbound connection to the hub.
 
 ```mermaid
 sequenceDiagram
     Site->>Hub: WebSocket /api/federation/projects/<project ID>/connect + token
-    Hub->>Site: get offers, run a job, terminate an instance
-    Site->>Cluster: the same call of its slurm backend
+    Hub->>Site: get offers, run a job, check whether it has started, terminate an instance
+    Site->>Cluster: the same call of its own backend
     Hub->>Site: HTTP request to a job's runner (submit, pull logs, stop, metrics, ...)
     Site->>Job: the same request, over SSH
 ```
@@ -34,17 +34,19 @@ cannot connect to the site, nor to the jobs there.
 - **Revocation.** The hub checks the token every minute, and disconnects the site once the token is
   changed, or the backend or the project is deleted.
 - **Transport.** The site connects over TLS only, unless the hub is on the same host (for tests).
+- **Kubernetes.** As without federation, the site's backend has an SSH jump pod with a node port. It
+  accepts only the site's key, and only the site has to reach it.
 
 | Who | Can | Cannot |
 |-----|-----|--------|
 | Anyone who reaches the hub | Try tokens; failures are logged | Tell from the answer whether a project has a site |
-| The hub and its users | Run containers on the cluster, with about the rights of the site's cluster account: Slurm isolates them little | Get the site's keys or credentials, or have it connect to anything but the hub's own jobs |
+| The hub and its users | Run containers on the cluster. Slurm isolates them little: they have about the rights of the site's cluster account | Get the site's keys or credentials, have it connect to anything but the hub's own jobs, or, on Kubernetes, get privileged containers, volumes, or labels |
 | The site | See and change all that the hub's project runs there, with its code and secrets | Reach other projects, or get the keys of the hub |
 | A job at the site | What any job on that cluster can, e.g. answer in place of its runner | Get the site's token, if the site server runs as another user |
 
 Neither side is protected from being kept busy by the other, or by a job there: as with any other
-backend, answers are trusted to be reasonable. So give the site a server and a cluster account that
-are for the hub only.
+backend, answers are trusted to be reasonable. So give the site a server, and a cluster account or
+namespace, that are for the hub only.
 
 ## Trying it
 
@@ -65,7 +67,8 @@ backends:
   token_hash: <the hash>
 ```
 
-On the site, configure a `slurm` backend in the project `main`, and start the server with
+On the site, configure a `slurm` or `kubernetes` backend in the project `main`, and start the server
+with
 
 ```shell
 DSTACK_SERVER_FEDERATION_HUB_URL=wss://<hub>:<port>/api/federation/projects/<project ID>/connect
@@ -77,12 +80,15 @@ own, so `<hub>:<port>` is that of a proxy in front of it, which has to pass WebS
 
 ## Limitations
 
-- Single-node tasks on Slurm only, without `dstack attach`, port forwarding, volumes, private
-  registries, or `dstack: true`. `dstack logs` shows their logs.
-- One site per project, one hub replica, and the same `dstack` version on both servers.
+- Single-node tasks only, without `dstack attach`, port forwarding, volumes, private registries,
+  `privileged`, or `dstack: true`. `dstack logs` shows their logs.
+- No VMs or SSH fleets: the hub cannot talk to their shim. Other backends that run containers may
+  need checks of what the hub passes to them.
+- One site per project, with one of the two backends, one hub replica, and the same `dstack` version
+  on both servers.
 - While the connection is broken, e.g. during a restart of the hub, running jobs go on, but new runs
   fail unless they have a `retry`, and jobs that are stopping are cancelled at once. After two
   minutes, the hub fails the running jobs too, and for 15 more it tries to cancel them. Then
-  `scancel` what is left.
+  cancel what is left on the cluster by hand.
 - Up to 12 MiB of code per job, or what the line transfers in 20 seconds. A job fails if it prints
   more than about 10 MiB between two requests of the hub, which are about 10 seconds apart.

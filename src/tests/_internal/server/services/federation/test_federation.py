@@ -25,7 +25,7 @@ from dstack._internal.core.backends.federated import link
 from dstack._internal.core.backends.federated.compute import FederatedCompute
 from dstack._internal.core.backends.federated.link import site_links
 from dstack._internal.core.consts import DSTACK_RUNNER_HTTP_PORT
-from dstack._internal.core.errors import ComputeError, SkipOffer
+from dstack._internal.core.errors import ComputeError, ProvisioningError, SkipOffer
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import RegistryAuth
 from dstack._internal.core.models.configurations import (
@@ -39,10 +39,13 @@ from dstack._internal.core.models.runs import (
     Job,
     JobProvisioningData,
     JobSpec,
+    JobStatus,
+    JobSubmission,
     Requirements,
     Run,
     RunStatus,
 )
+from dstack._internal.core.models.volumes import InstanceMountPoint
 from dstack._internal.server import settings
 from dstack._internal.server.app import register_routes
 from dstack._internal.server.main import app
@@ -140,8 +143,8 @@ def slurm() -> Iterator[Mock]:
     slurm.run_job.return_value = get_job_provisioning_data(
         backend=BackendType.SLURM, hostname="10.0.0.1", ssh_port=10022
     )
-    lease = Mock(return_value=nullcontext(Mock(compute=lambda: slurm)))
-    with patch.object(site, "lease_project_backend_by_type", lease):
+    backends = [Mock(TYPE=BackendType.RUNPOD), Mock(TYPE=BackendType.SLURM, compute=lambda: slurm)]
+    with patch.object(site, "lease_project_backends", Mock(return_value=nullcontext(backends))):
         yield slurm
 
 
@@ -222,7 +225,7 @@ class TestRunJob:
         jpd = await _run_job(compute, offer)
         kwargs = slurm.run_job.call_args.kwargs
         assert kwargs["run"].run_spec.run_name == "hub-run"
-        assert kwargs["instance_offer"].region == "cluster1"
+        assert kwargs["instance_offer"] == site_offer
         assert kwargs["project_ssh_public_key"] == "public key of the site"
         assert "key of the hub" not in str(kwargs)
         assert "10.0.0.1" not in jpd.model_dump_json()
@@ -234,6 +237,38 @@ class TestRunJob:
 
         await run_async(compute.terminate_instance, jpd.instance_id, jpd.region, jpd.backend_data)
         slurm.terminate_instance.assert_called_once()
+
+    async def test_waits_until_job_has_address(
+        self, compute: FederatedCompute, slurm: Mock, pool: Mock
+    ):
+        def update(jpd: JobProvisioningData, public_key: str, private_key: str) -> None:
+            assert private_key == "private key of the site"
+            jpd.hostname, jpd.instance_type.name = "10.0.0.2", "node-2"
+
+        slurm.run_job.return_value.hostname = None
+        jpd = await _run_job(compute, slurm.get_offers.return_value[0])
+        await run_async(compute.update_provisioning_data, jpd, "", "key of the hub")
+        assert jpd.hostname is None
+        slurm.update_provisioning_data.side_effect = update
+        await run_async(compute.update_provisioning_data, jpd, "", "key of the hub")
+        assert (jpd.hostname, jpd.instance_type.name) == ("site.invalid", "node-2")
+        assert await run_async(_get_runner_version, "key of the hub", jpd, None, None) == "1.2.3"
+        assert pool.connection.call_args.args[0].target.hostname == "10.0.0.2"
+
+    async def test_drops_settings_that_reach_beyond_the_container(
+        self, compute: FederatedCompute, slurm: Mock
+    ):
+        await _run_job(
+            compute,
+            slurm.get_offers.return_value[0],
+            configuration=TaskConfiguration(commands=["true"], tags={"app": "of-the-site"}),
+            privileged=True,
+            volumes=[InstanceMountPoint(instance_path="/", path="/node")],
+        )
+        run, job = (slurm.run_job.call_args.kwargs[name] for name in ("run", "job"))
+        assert (job.job_spec.privileged, job.job_spec.volumes) == (False, [])
+        assert run.run_spec.configuration.tags is None
+        assert job.job_submissions == []  # They have the hub's `provider_ref`
 
     @pytest.mark.parametrize(
         ("run_name", "image"),
@@ -273,7 +308,7 @@ class TestRunJob:
 
 
 class TestErrors:
-    @pytest.mark.parametrize("error_type", [ComputeError, SkipOffer])
+    @pytest.mark.parametrize("error_type", [ComputeError, ProvisioningError, SkipOffer])
     async def test_hub_gets_errors_of_backend(
         self, compute: FederatedCompute, slurm: Mock, error_type: type[ComputeError]
     ):
@@ -340,7 +375,7 @@ async def _run_job(
     run_name: str = "hub-run",
     image: str = "ubuntu",
     configuration: AnyRunConfiguration = TaskConfiguration(commands=["true"]),
-    registry_auth: Optional[RegistryAuth] = None,
+    **job_spec_fields: Any,
 ) -> JobProvisioningData:
     now = get_current_datetime()
     run = Run(
@@ -359,13 +394,17 @@ async def _run_job(
         commands=["true"],
         env={},
         image_name=image,
-        registry_auth=registry_auth,
         requirements=REQUIREMENTS,
+        **job_spec_fields,
+    )
+    status = JobStatus.SUBMITTED
+    submission = JobSubmission(
+        id=uuid4(), submission_num=0, submitted_at=now, last_processed_at=now, status=status
     )
     return await run_async(
         compute.run_job,
         run=run,
-        job=Job(job_spec=job_spec, job_submissions=[]),
+        job=Job(job_spec=job_spec, job_submissions=[submission]),
         instance_offer=offer,
         project_name="hub-project",
         project_ssh_public_key="public key of the hub",

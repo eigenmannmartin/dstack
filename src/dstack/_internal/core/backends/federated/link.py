@@ -40,6 +40,15 @@ class SiteInstance(CoreModel):
     """What the site has to know about the instance, encrypted by the site."""
     instance_id: str
     instance_type: InstanceType
+    is_ready: bool
+    """Whether the site knows the address of the job."""
+
+
+class UpdateProvisioningData(CoreModel):
+    """Answered with `SiteInstance`."""
+
+    method: Literal["update_provisioning_data"] = "update_provisioning_data"
+    handle: str
 
 
 class TerminateInstance(CoreModel):
@@ -64,7 +73,7 @@ class RunnerResponse(CoreModel):
     body: str
 
 
-AnyCall = Union[GetOffers, RunJob, TerminateInstance, RunnerRequest]
+AnyCall = Union[GetOffers, RunJob, UpdateProvisioningData, TerminateInstance, RunnerRequest]
 
 
 class Request(CoreModel):
@@ -76,8 +85,8 @@ class Response(CoreModel):
     id: int
     result: Any = None
     error: Optional[str] = None
-    skip_offer: bool = False
-    """The error is a `SkipOffer`, which does not count against the limit of offers to try."""
+    error_type: Optional[str] = None
+    """The name of its class, since the server handles some errors of backends differently."""
 
 
 def dump_message(message: Union[Request, Response]) -> str:

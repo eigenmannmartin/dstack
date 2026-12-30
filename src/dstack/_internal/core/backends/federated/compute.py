@@ -8,6 +8,7 @@ from dstack._internal.core.backends.federated.link import (
     RunJob,
     SiteInstance,
     TerminateInstance,
+    UpdateProvisioningData,
     call_site,
 )
 from dstack._internal.core.consts import DSTACK_RUNNER_SSH_PORT
@@ -21,7 +22,7 @@ from dstack._internal.core.models.volumes import Volume
 
 OFFERS_TIMEOUT = 20
 RUN_JOB_TIMEOUT = 150  # `slurm` waits up to a minute for the job to start
-TERMINATE_TIMEOUT = 60
+INSTANCE_TIMEOUT = 60
 
 
 class FederatedInstanceBackendData(CoreModel):
@@ -75,24 +76,41 @@ class FederatedCompute(Compute):
             raise SkipOffer("Sites do not support private registries")
         call = RunJob(run=run, job=job, offer=instance_offer, requirements=requirements)
         instance = call_site(self._project_id, call, SiteInstance, RUN_JOB_TIMEOUT)
-        return JobProvisioningData(
+        provisioning_data = JobProvisioningData(
             backend=BackendType.FEDERATED,
             instance_type=instance.instance_type,
             instance_id=instance.instance_id,
-            # The server waits for an address. Only the site has it, and connects to it.
-            hostname="site.invalid",
-            ssh_port=DSTACK_RUNNER_SSH_PORT,
             region=instance_offer.region,
             price=instance_offer.price,
             username="root",
             dockerized=False,
-            backend_data=FederatedInstanceBackendData(
-                project_id=self._project_id, handle=instance.handle
-            ).model_dump_json(),
         )
+        self._update(provisioning_data, instance)
+        return provisioning_data
+
+    def update_provisioning_data(
+        self,
+        provisioning_data: JobProvisioningData,
+        project_ssh_public_key: str,
+        project_ssh_private_key: str,
+    ) -> None:
+        data = FederatedInstanceBackendData.load(provisioning_data.backend_data)
+        call = UpdateProvisioningData(handle=data.handle)
+        instance = call_site(self._project_id, call, SiteInstance, INSTANCE_TIMEOUT)
+        self._update(provisioning_data, instance)
 
     def terminate_instance(
         self, instance_id: str, region: str, backend_data: Optional[str] = None
     ) -> None:
         call = TerminateInstance(handle=FederatedInstanceBackendData.load(backend_data).handle)
-        call_site(self._project_id, call, type(None), TERMINATE_TIMEOUT)
+        call_site(self._project_id, call, type(None), INSTANCE_TIMEOUT)
+
+    def _update(self, provisioning_data: JobProvisioningData, instance: SiteInstance) -> None:
+        provisioning_data.backend_data = FederatedInstanceBackendData(
+            project_id=self._project_id, handle=instance.handle
+        ).model_dump_json()
+        provisioning_data.instance_type = instance.instance_type
+        if instance.is_ready:
+            # The server waits for an address. Only the site has it, and connects to it.
+            provisioning_data.hostname = "site.invalid"
+            provisioning_data.ssh_port = DSTACK_RUNNER_SSH_PORT
