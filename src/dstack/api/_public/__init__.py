@@ -43,7 +43,7 @@ class Client:
         self._runs = RunCollection(api_client, project_name, self)
         if ssh_identity_file is not None:
             logger.warning(
-                "[code]ssh_identity_file[/code] in [code]Client[/code] is deprecated and ignored; will be removed"
+                "`ssh_identity_file` in `Client` is deprecated and ignored; will be removed"
                 " since 0.19.40"
             )
 
