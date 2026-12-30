@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import nullcontext
@@ -20,9 +21,22 @@ from dstack._internal.core.backends.federated.compute import FederatedCompute
 from dstack._internal.core.backends.federated.link import site_links
 from dstack._internal.core.errors import ComputeError, SkipOffer
 from dstack._internal.core.models.backends.base import BackendType
+from dstack._internal.core.models.common import RegistryAuth
+from dstack._internal.core.models.configurations import (
+    AnyRunConfiguration,
+    DevEnvironmentConfiguration,
+    TaskConfiguration,
+)
 from dstack._internal.core.models.instances import InstanceOfferWithAvailability
 from dstack._internal.core.models.resources import ResourcesSpec
-from dstack._internal.core.models.runs import Requirements
+from dstack._internal.core.models.runs import (
+    Job,
+    JobProvisioningData,
+    JobSpec,
+    Requirements,
+    Run,
+    RunStatus,
+)
 from dstack._internal.server import settings
 from dstack._internal.server.main import app
 from dstack._internal.server.services.federation import hub, site
@@ -31,8 +45,10 @@ from dstack._internal.server.testing.common import (
     create_project,
     create_user,
     get_instance_offer_with_availability,
+    get_job_provisioning_data,
+    get_run_spec,
 )
-from dstack._internal.utils.common import run_async
+from dstack._internal.utils.common import get_current_datetime, run_async
 
 TOKEN = "the-token-of-the-site"
 REQUIREMENTS = Requirements(resources=ResourcesSpec())
@@ -106,6 +122,9 @@ def slurm() -> Iterator[Mock]:
     slurm.get_offers.return_value = [
         get_instance_offer_with_availability(backend=BackendType.SLURM, region="cluster1")
     ]
+    slurm.run_job.return_value = get_job_provisioning_data(
+        backend=BackendType.SLURM, hostname="10.0.0.1", ssh_port=10022
+    )
     lease = Mock(return_value=nullcontext(Mock(compute=lambda: slurm)))
     with patch.object(site, "lease_project_backend_by_type", lease):
         yield slurm
@@ -136,6 +155,60 @@ class TestConnectSite:
                 async with _connect(port, _get_path(project_id), TOKEN):
                     await asyncio.wait_for(previous.wait_closed(), timeout=5)
                     assert project_id in site_links
+
+
+class TestRunJob:
+    async def test_runs_job_at_site(self, compute: FederatedCompute, slurm: Mock):
+        (offer,) = await _get_offers(compute)
+        (site_offer,) = slurm.get_offers.return_value
+        assert offer == site_offer.model_copy(update={"backend": BackendType.FEDERATED})
+
+        jpd = await _run_job(compute, offer)
+        kwargs = slurm.run_job.call_args.kwargs
+        assert kwargs["run"].run_spec.run_name == "hub-run"
+        assert kwargs["instance_offer"].region == "cluster1"
+        assert kwargs["project_ssh_public_key"] == "public key of the site"
+        assert "key of the hub" not in str(kwargs)
+        assert "10.0.0.1" not in jpd.model_dump_json()
+
+        await run_async(compute.terminate_instance, jpd.instance_id, jpd.region, jpd.backend_data)
+        slurm.terminate_instance.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("run_name", "image"),
+        [("hub-run\n", "ubuntu"), ("hub-run", "ubuntu\nEOF\ntouch /tmp/pwned")],
+    )
+    async def test_refuses_what_would_get_out_of_the_script(
+        self, compute: FederatedCompute, slurm: Mock, run_name: str, image: str
+    ):
+        (offer,) = await _get_offers(compute)
+        with pytest.raises(ComputeError):
+            await _run_job(compute, offer, run_name=run_name, image=image)
+        slurm.run_job.assert_not_called()
+
+    async def test_refuses_handles_that_the_site_has_not_made(
+        self, compute: FederatedCompute, slurm: Mock
+    ):
+        jpd = await _run_job(compute, slurm.get_offers.return_value[0])
+        handle = slurm.run_job.return_value.model_dump_json()
+        backend_data = json.dumps({**json.loads(jpd.backend_data or ""), "handle": handle})
+        with pytest.raises(ComputeError):
+            await run_async(compute.terminate_instance, jpd.instance_id, jpd.region, backend_data)
+        slurm.terminate_instance.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "unsupported",
+        [
+            {"configuration": DevEnvironmentConfiguration(ide="vscode")},
+            {"configuration": TaskConfiguration(commands=["true"], dstack=True)},
+            {"registry_auth": RegistryAuth(username="hub", password="secret")},
+        ],
+    )
+    async def test_does_not_send_unsupported_jobs(
+        self, compute: FederatedCompute, slurm: Mock, unsupported: dict[str, Any]
+    ):
+        with pytest.raises(SkipOffer):
+            await _run_job(compute, slurm.get_offers.return_value[0], **unsupported)
 
 
 class TestErrors:
@@ -195,6 +268,49 @@ class TestRunSite:
 
 async def _get_offers(compute: FederatedCompute) -> list[InstanceOfferWithAvailability]:
     return list(await run_async(compute.get_offers, REQUIREMENTS, False, False))
+
+
+async def _run_job(
+    compute: FederatedCompute,
+    offer: InstanceOfferWithAvailability,
+    run_name: str = "hub-run",
+    image: str = "ubuntu",
+    configuration: AnyRunConfiguration = TaskConfiguration(commands=["true"]),
+    registry_auth: Optional[RegistryAuth] = None,
+) -> JobProvisioningData:
+    now = get_current_datetime()
+    run = Run(
+        id=uuid4(),
+        project_name="hub-project",
+        user="hub-user",
+        submitted_at=now,
+        last_processed_at=now,
+        status=RunStatus.SUBMITTED,
+        run_spec=get_run_spec(repo_id="repo", run_name=run_name, configuration=configuration),
+        jobs=[],
+    )
+    job_spec = JobSpec(
+        job_num=0,
+        job_name="hub-run-0-0",
+        commands=["true"],
+        env={},
+        image_name=image,
+        registry_auth=registry_auth,
+        requirements=REQUIREMENTS,
+    )
+    return await run_async(
+        compute.run_job,
+        run=run,
+        job=Job(job_spec=job_spec, job_submissions=[]),
+        instance_offer=offer,
+        project_name="hub-project",
+        project_ssh_public_key="public key of the hub",
+        project_ssh_private_key="private key of the hub",
+        volumes=[],
+        placement_group=None,
+        requirements=REQUIREMENTS,
+        extra_authorized_keys=[],
+    )
 
 
 def _get_config(token: str) -> dict[str, Any]:
