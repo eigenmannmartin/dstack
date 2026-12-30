@@ -1,7 +1,7 @@
 """Add JobModel.held_instance_ids
 
-Revision ID: 9d2e5c71a4b8
-Revises: f0b46765528b
+Revision ID: 5f4505a7d939
+Revises: def95c448be8
 Create Date: 2026-12-30 02:01:00.000000+00:00
 
 """
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision = "9d2e5c71a4b8"
-down_revision = "f0b46765528b"
+revision = "5f4505a7d939"
+down_revision = "def95c448be8"
 branch_labels = None
 depends_on = None
 

@@ -1,6 +1,6 @@
 """Add JobModel.wait_reason
 
-Revision ID: f0b46765528b
+Revision ID: def95c448be8
 Revises: 82b1961baced
 Create Date: 2026-12-30 02:00:00.000000+00:00
 
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision = "f0b46765528b"
+revision = "def95c448be8"
 down_revision = "82b1961baced"
 branch_labels = None
 depends_on = None
