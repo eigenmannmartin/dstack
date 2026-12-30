@@ -36,7 +36,8 @@ from dstack._internal.server.services.prometheus.client_metrics import run_metri
 from dstack._internal.server.services.runs import get_run_spec, switch_run_status
 from dstack._internal.server.services.runs.plan import (
     get_instance_offers_from_instances,
-    get_run_candidate_fleet_models_filters,
+    get_run_candidate_fleet_filters,
+    get_unusable_instance_ids,
     select_run_candidate_fleet_models_with_filters,
 )
 from dstack._internal.server.services.runs.priority import get_blocks_kept_for_runs_before
@@ -83,20 +84,23 @@ async def plan_preemption(
     Idle blocks kept for runs with a higher priority are not free, and instances drained for
     them are not used, since the blocks freed there would be kept too.
     """
-    fleet_filters, instance_filters = await get_run_candidate_fleet_models_filters(
-        session=session,
-        project=project,
-        run_model=run_model,
-        run_spec=run_spec,
+    unusable_instance_ids = set(
+        await get_unusable_instance_ids(session=session, project=project, run_model=run_model)
     )
+    # Blocks are kept on all instances, including those the job cannot use.
     fleet_models, _ = await select_run_candidate_fleet_models_with_filters(
         session=session,
-        fleet_filters=fleet_filters,
-        instance_filters=instance_filters,
+        fleet_filters=get_run_candidate_fleet_filters(
+            project=project, run_model=run_model, run_spec=run_spec
+        ),
+        instance_filters=[InstanceModel.deleted == False],
         lock_instances=False,
     )
     kept_blocks = await get_blocks_kept_for_runs_before(
-        session=session, fleet_models=fleet_models, run_model=run_model
+        session=session,
+        fleet_models=fleet_models,
+        run_model=run_model,
+        include_busy_instances=True,
     )
     instance_offers_by_fleet = []
     for fleet_model in fleet_models:
@@ -115,6 +119,7 @@ async def plan_preemption(
                 include_busy_for_multinode=True,
             )
             if instance.status in [InstanceStatus.IDLE, InstanceStatus.BUSY]
+            and instance.id not in unusable_instance_ids
             and instance.id not in kept_blocks.drained_instance_ids
         ]
         if len(instance_offers) >= nodes:

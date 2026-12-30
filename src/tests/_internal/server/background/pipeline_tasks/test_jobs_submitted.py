@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import uuid
 from collections.abc import Container
@@ -3998,6 +3999,17 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
         # but counts towards `nodes.max`.
         _, [holder_job] = await _create_task(session, project, repo, user, "big", _minutes_ago(10))
         holder_job.held_instance_ids = json.dumps([str(held_instance.id)])
+        # An idle instance kept for a run with a higher priority in a fleet that is not a cluster
+        # is no reason for the task to wait.
+        other_fleet = await create_fleet(
+            session=session,
+            project=project,
+            spec=get_fleet_spec(get_fleet_configuration(name="other")),
+        )
+        await _create_instances(session=session, fleet=other_fleet, busy_blocks=[0])
+        await _create_task(
+            session, project, repo, user, "vip", _minutes_ago(2), priority=1, fleets=["other"]
+        )
         _, [master_job, *other_jobs] = await _create_task(
             session,
             project,
@@ -4023,8 +4035,13 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
         for other_job in other_jobs:
             assert not (await _get_job(session, other_job.id)).instance_assigned
 
+    @pytest.mark.parametrize("kept_only_under_fleet_lock", [False, True])
     async def test_does_not_take_instances_kept_for_runs_with_higher_priority(
-        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: JobSubmittedWorker,
+        kept_only_under_fleet_lock: bool,
     ):
         project = await create_project(session=session)
         user = await create_user(session=session)
@@ -4046,14 +4063,26 @@ class TestJobSubmittedWorkerAssignsNodeGroup:
             session, project, repo, user, "run", _minutes_ago(10), nodes=3
         )
 
-        await _process_job(session=session, worker=worker, job_model=master_job)
+        with (
+            patch(
+                "dstack._internal.server.background.pipeline_tasks.jobs_submitted._load_kept_blocks",
+                AsyncMock(
+                    return_value=KeptBlocks(blocks={}, fleet_ids={fleet.id}, first_run_model=None)
+                ),
+            )
+            if kept_only_under_fleet_lock
+            else contextlib.nullcontext()
+        ):
+            await _process_job(session=session, worker=worker, job_model=master_job)
 
         for job in [master_job, *other_jobs]:
             assert not (await _get_job(session, job.id)).instance_assigned
-        master_job = await _get_job(session, master_job.id)
-        assert (
-            master_job.wait_reason == "Idle instances are kept for run vip with a higher priority"
-        )
+        if not kept_only_under_fleet_lock:
+            master_job = await _get_job(session, master_job.id)
+            assert (
+                master_job.wait_reason
+                == "Idle instances are kept for run vip with a higher priority"
+            )
 
     @pytest.mark.parametrize("taken", ["other-job", "instance"])
     async def test_retries_when_node_group_cannot_be_assigned_at_once(
@@ -4477,12 +4506,14 @@ class TestJobSubmittedWorkerPreemptsRuns:
         assert job.wait_reason is None
 
     @pytest.mark.parametrize(
-        ("vip_cpu", "preempts"),
+        ("busy_blocks", "vip_cpu", "preempts"),
         [
             # "vip" keeps the idle block, so "run" needs the block of "small".
-            pytest.param("1..", True, id="idle-block-kept"),
+            pytest.param(1, "1..", True, id="idle-block-kept"),
             # "vip" can only use the whole instance, so the freed block would be kept for it too.
-            pytest.param("2..", False, id="instance-drained"),
+            pytest.param(1, "2..", False, id="instance-drained"),
+            # No block is idle yet, but the freed block would be kept for "vip".
+            pytest.param(2, "1..", False, id="instance-busy"),
         ],
     )
     async def test_does_not_count_blocks_kept_for_run_with_higher_priority_as_free(
@@ -4490,6 +4521,7 @@ class TestJobSubmittedWorkerPreemptsRuns:
         test_db,
         session: AsyncSession,
         worker: JobSubmittedWorker,
+        busy_blocks: int,
         vip_cpu: str,
         preempts: bool,
     ):
@@ -4498,7 +4530,7 @@ class TestJobSubmittedWorkerPreemptsRuns:
         repo = await create_repo(session=session, project_id=project.id)
         fleet = await _create_ssh_fleet(session=session, project=project, hosts=1)
         [instance] = await _create_instances(
-            session=session, fleet=fleet, busy_blocks=[1], total_blocks=2
+            session=session, fleet=fleet, busy_blocks=[busy_blocks], total_blocks=2
         )
         small_run, _ = await _create_task(
             session, project, repo, user, "small", _minutes_ago(5), instance, preemptible=True
@@ -4549,6 +4581,31 @@ class TestJobSubmittedWorkerPreemptsRuns:
         # "holder" keeps the cheapest instance, and "vip" the cheapest one it can use.
         job = await _get_job(session, job.id)
         assert job.instance_id == instances[3].id
+
+    async def test_does_not_take_instance_kept_for_run_that_can_use_held_instance(
+        self, test_db, session: AsyncSession, worker: JobSubmittedWorker
+    ):
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await _create_ssh_fleet(session=session, project=project, hosts=3)
+        instances = await _create_instances(session=session, fleet=fleet, busy_blocks=[0, 0, 1])
+        # "vip" fits into the fleet only with the instance held for "holder".
+        await _create_task(
+            session, project, repo, user, "vip", _minutes_ago(3), priority=10, nodes=3
+        )
+        _, [holder_job] = await _create_task(
+            session, project, repo, user, "holder", _minutes_ago(2)
+        )
+        holder_job.held_instance_ids = json.dumps([str(instances[0].id)])
+        _, [job] = await _create_task(session, project, repo, user, "run", _minutes_ago(1))
+
+        await _process_job(session=session, worker=worker, job_model=job)
+
+        job = await _get_job(session, job.id)
+        assert not job.instance_assigned
+        assert job.wait_reason == "Idle instances are kept for run vip with a higher priority"
+        assert job.held_instance_ids is None
 
 
 def _minutes_ago(minutes: int) -> datetime:
@@ -4609,6 +4666,7 @@ async def _create_task(
     instance_names: Sequence[str] = (),
     group_nodes: Sequence[int] = (),
     volumes: Sequence[VolumeMountPoint] = (),
+    fleets: Optional[list[str]] = None,
 ) -> tuple[RunModel, list[JobModel]]:
     """
     Creates a task with a job for each node that waits in the queue, or that runs on `instance`.
@@ -4644,6 +4702,7 @@ async def _create_task(
             ),
             creation_policy=creation_policy,
             instances=[InstanceNameSelector(name=n) for n in instance_names] or None,
+            fleets=fleets,
         ),
     )
     run = await create_run(

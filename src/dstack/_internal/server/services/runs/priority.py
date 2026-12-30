@@ -11,7 +11,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Collection, Optional
 
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,10 +54,11 @@ from dstack._internal.server.services.runs import get_run_spec
 from dstack._internal.server.services.runs.plan import (
     get_instance_offers_from_instances,
     get_run_candidate_fleet_filters,
-    get_run_candidate_fleet_models_filters,
+    get_unusable_instance_ids,
     is_instance_offer_available,
     select_run_candidate_fleet_models_with_filters,
 )
+from dstack._internal.server.services.runs.queue import filter_held_instance_ids, load_holds
 from dstack._internal.utils.common import batched, get_or_error
 
 
@@ -83,6 +84,7 @@ async def get_blocks_kept_for_runs_before(
     fleet_models: list[FleetModel],
     run_model: RunModel,
     include_same_priority: bool = False,
+    include_busy_instances: bool = False,
 ) -> KeptBlocks:
     """
     Hands out the idle blocks of `fleet_models` to the runs that wait for capacity and go
@@ -90,14 +92,18 @@ async def get_blocks_kept_for_runs_before(
     those with the same priority submitted earlier. In every fleet, each replica of such
     a run gets the blocks its jobs without an instance can use, if the fleet's instances
     can fit all these jobs.
-    Only the instances loaded in `fleet_models` are counted.
+    Only the instances loaded in `fleet_models` are counted. The instances held for runs that
+    a waiting run cannot pass count toward its fit, as busy instances do, but keep no blocks
+    for it.
+    If `include_busy_instances`, all these runs are looked at even when no blocks are idle,
+    so that `drained_instance_ids` also has the busy instances drained for them.
     """
     kept_blocks: dict[uuid.UUID, int] = defaultdict(int)
     fleet_ids: set[uuid.UUID] = set()
     first_run_model: Optional[RunModel] = None
     drained_instance_ids: set[uuid.UUID] = set()
     waiting_runs: list[_RunWaitingForCapacity] = []
-    if _have_idle_blocks(fleet_models, kept_blocks):
+    if include_busy_instances or _have_idle_blocks(fleet_models, kept_blocks):
         waiting_runs = await _load_runs_waiting_for_capacity(
             session=session,
             fleet_models=fleet_models,
@@ -106,9 +112,17 @@ async def get_blocks_kept_for_runs_before(
         )
     key_to_candidate_fleet_ids: dict[_CandidateFleetsKey, set[uuid.UUID]] = {}
     instance_data_cache = InstanceDataCache()
+    holds = await load_holds(session) if waiting_runs else []
     for waiting_run in waiting_runs:
-        if not _have_idle_blocks(fleet_models, kept_blocks):
+        if not include_busy_instances and not _have_idle_blocks(fleet_models, kept_blocks):
             break
+        held_instance_ids = set(
+            filter_held_instance_ids(
+                holds,
+                project_id=waiting_run.run_model.project_id,
+                run_model=waiting_run.run_model,
+            )
+        )
         fleet_id_to_instances = await _get_run_candidate_instances(
             session=session,
             waiting_run=waiting_run,
@@ -119,10 +133,18 @@ async def get_blocks_kept_for_runs_before(
             if not _can_be_assigned_to_fleet(waiting_run, fleet_model):
                 continue
             instances = fleet_id_to_instances.get(fleet_model.id, [])
-            if fleet_model.id in fleet_ids and not _can_use_instances(
-                waiting_run=waiting_run,
-                instances=[i for i in instances if _has_non_busy_blocks(i)],
-                instance_data_cache=instance_data_cache,
+            if (
+                fleet_model.id in fleet_ids
+                and not include_busy_instances
+                and not _can_use_instances(
+                    waiting_run=waiting_run,
+                    instances=[
+                        i
+                        for i in instances
+                        if _has_non_busy_blocks(i) and i.id not in held_instance_ids
+                    ],
+                    instance_data_cache=instance_data_cache,
+                )
             ):
                 # The fleet is already in `fleet_ids`, and the run can keep no blocks in it.
                 continue
@@ -137,7 +159,9 @@ async def get_blocks_kept_for_runs_before(
             kept_blocks_num = sum(kept_blocks.values())
             for jobs_offers in replicas_jobs_offers:
                 if _jobs_can_fit_into_instances(jobs_offers):
-                    _keep_blocks_for_jobs(kept_blocks, jobs_offers, drained_instance_ids)
+                    _keep_blocks_for_jobs(
+                        kept_blocks, jobs_offers, drained_instance_ids, held_instance_ids
+                    )
             if sum(kept_blocks.values()) > kept_blocks_num and first_run_model is None:
                 first_run_model = waiting_run.run_model
     if not _have_idle_blocks(fleet_models, kept_blocks):
@@ -170,12 +194,18 @@ async def can_retrying_run_get_released_instances(
     )
     if waiting_run is None:
         return False
-    fleet_filters, instance_filters = await get_run_candidate_fleet_models_filters(
-        session=session,
-        project=run_model.project,
-        run_model=None,
-        run_spec=waiting_run.run_spec,
+    fleet_filters = get_run_candidate_fleet_filters(
+        project=run_model.project, run_model=None, run_spec=waiting_run.run_spec
     )
+    instance_filters = [
+        InstanceModel.deleted == False,
+        # As for the run's jobs once submitted, not all held instances are unusable.
+        InstanceModel.id.not_in(
+            await get_unusable_instance_ids(
+                session=session, project=run_model.project, run_model=run_model
+            )
+        ),
+    ]
     res = await session.execute(
         select(InstanceModel.id)
         .join(InstanceModel.fleet)
@@ -630,22 +660,24 @@ def _keep_blocks_for_jobs(
     kept_blocks: dict[uuid.UUID, int],
     jobs_offers: _JobsOffers,
     drained_instance_ids: set[uuid.UUID],
+    held_instance_ids: Collection[uuid.UUID] = (),
 ) -> int:
     """
-    Adds to `kept_blocks` the idle blocks that the jobs can use. A job that no instance
-    has enough idle blocks for keeps the idle blocks of all the instances it can use,
-    and adds them to `drained_instance_ids`.
+    Adds to `kept_blocks` the idle blocks that the jobs can use, except on `held_instance_ids`.
+    A job that no other instance has enough idle blocks for keeps the idle blocks of all
+    the other instances it can use, and adds them to `drained_instance_ids`.
     Returns the number of jobs that got all the blocks they need.
     """
     jobs_with_blocks = 0
     for job_offers in jobs_offers:
-        for instance, offer in job_offers:
+        usable_offers = [(i, o) for i, o in job_offers if i.id not in held_instance_ids]
+        for instance, offer in usable_offers:
             if is_instance_offer_available(instance, offer, kept_blocks):
                 kept_blocks[instance.id] += offer.blocks
                 jobs_with_blocks += 1
                 break
         else:
-            for instance, _ in job_offers:
+            for instance, _ in usable_offers:
                 drained_instance_ids.add(instance.id)
                 idle_blocks = _get_idle_blocks(instance)
                 if idle_blocks > 0:

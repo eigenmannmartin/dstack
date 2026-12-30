@@ -165,7 +165,6 @@ from dstack._internal.server.services.runs.priority import (
 from dstack._internal.server.services.runs.queue import (
     RUN_QUEUED_AT,
     dump_held_instance_ids,
-    get_held_instance_ids,
     is_queued_run_spec,
     load_held_instance_ids,
 )
@@ -1273,9 +1272,20 @@ async def _load_kept_blocks(
     fleet_models: list[FleetModel],
 ) -> KeptBlocks:
     async with get_session_ctx() as session:
+        # Blocks are kept on all instances, including those the job cannot use,
+        # as under the fleet lock.
+        (
+            fleets_with_instances,
+            fleets_without_instances,
+        ) = await select_run_candidate_fleet_models_with_filters(
+            session=session,
+            fleet_filters=[FleetModel.id.in_([f.id for f in fleet_models])],
+            instance_filters=[InstanceModel.deleted == False],
+            lock_instances=False,
+        )
         return await get_blocks_kept_for_runs_before(
             session=session,
-            fleet_models=fleet_models,
+            fleet_models=fleets_with_instances + fleets_without_instances,
             run_model=context.run_model,
         )
 
@@ -1293,6 +1303,16 @@ def _get_kept_instances_message(
     if not kept_blocks.blocks:
         return None
     for fleet_model in fleet_models:
+        # As in `find_optimal_fleet_with_offers()`.
+        if (
+            preconditions.prepared_job_volumes.volumes
+            and fleet_model.project_id != context.project.id
+        ) or (
+            context.multinode
+            and get_fleet_spec(fleet_model).configuration.placement
+            != InstanceGroupPlacement.CLUSTER
+        ):
+            continue
         instance_offers = get_instance_offers_in_fleet(
             fleet_model=fleet_model,
             run_spec=context.run.run_spec,
@@ -1552,10 +1572,6 @@ async def _lock_fleet_and_get_kept_blocks(
         exit_stack=exit_stack,
         session=session,
         fleet_id=fleet_id,
-        # As at selection, blocks are not kept on instances held for runs the job cannot pass.
-        excluded_instance_ids=await get_held_instance_ids(
-            session=session, project_id=context.project.id, run_model=context.run_model
-        ),
     )
     if fleet_model is None:
         return None
@@ -1571,9 +1587,8 @@ async def _lock_fleet_with_instances(
     exit_stack: AsyncExitStack,
     session: AsyncSession,
     fleet_id: uuid.UUID,
-    excluded_instance_ids: Sequence[uuid.UUID] = (),
 ) -> Optional[FleetModel]:
-    """Lock a fleet and load its non-deleted instances, except `excluded_instance_ids`.
+    """Lock a fleet and load its non-deleted instances.
 
     Returns the fleet model with instances loaded, or None if the fleet
     cannot be locked (e.g. it is gone, deleted, or already locked by another pipeline).
@@ -1584,14 +1599,7 @@ async def _lock_fleet_with_instances(
             FleetModel.id == fleet_id,
             FleetModel.deleted == False,
         )
-        .options(
-            selectinload(
-                FleetModel.instances.and_(
-                    InstanceModel.deleted == False,
-                    InstanceModel.id.not_in(excluded_instance_ids),
-                )
-            )
-        )
+        .options(selectinload(FleetModel.instances.and_(InstanceModel.deleted == False)))
         .execution_options(populate_existing=True)
         .with_for_update(skip_locked=True, key_share=True)
     )
@@ -1613,14 +1621,7 @@ async def _lock_fleet_with_instances(
             FleetModel.id == fleet_id,
             FleetModel.deleted == False,
         )
-        .options(
-            selectinload(
-                FleetModel.instances.and_(
-                    InstanceModel.deleted == False,
-                    InstanceModel.id.not_in(excluded_instance_ids),
-                )
-            )
-        )
+        .options(selectinload(FleetModel.instances.and_(InstanceModel.deleted == False)))
         .execution_options(populate_existing=True)
     )
     return res.scalars().unique().one_or_none()

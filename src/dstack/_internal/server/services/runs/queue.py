@@ -90,6 +90,13 @@ async def get_held_instance_ids(
     without a lower priority, or all held instances if the run is not submitted yet
     (`run_model` is `None`).
     """
+    return filter_held_instance_ids(
+        await load_holds(session), project_id=project_id, run_model=run_model
+    )
+
+
+async def load_holds(session: AsyncSession) -> list[tuple[RunModel, list[uuid.UUID]]]:
+    """Returns the runs that hold instances, with the instances they hold."""
     res = await session.execute(
         select(JobModel.held_instance_ids, RunModel)
         .join(RunModel, RunModel.id == JobModel.run_id)
@@ -100,8 +107,17 @@ async def get_held_instance_ids(
         )
         .options(raiseload(RunModel.jobs))
     )
+    return [(holder, load_held_instance_ids(held)) for held, holder in res.all()]
+
+
+def filter_held_instance_ids(
+    holds: list[tuple[RunModel, list[uuid.UUID]]],
+    project_id: uuid.UUID,
+    run_model: Optional[RunModel],
+) -> list[uuid.UUID]:
+    """Returns the instances of `holds` that `get_held_instance_ids()` returns."""
     held_instance_ids = []
-    for held, holder in res.all():
+    for holder, instance_ids in holds:
         if run_model is not None and (
             holder.id == run_model.id
             or (
@@ -112,5 +128,5 @@ async def get_held_instance_ids(
             or run_model.priority > holder.priority
         ):
             continue
-        held_instance_ids.extend(load_held_instance_ids(held))
+        held_instance_ids.extend(instance_ids)
     return held_instance_ids
