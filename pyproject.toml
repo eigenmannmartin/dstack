@@ -224,6 +224,8 @@ server = [
     "fastapi",
     "starlette>=1.2.0",
     "uvicorn[standard]",
+    # The connection of a federation site to its hub.
+    "websockets>=17.0",
     # Required by FastAPI to parse `UploadFile` form data.
     "python-multipart>=0.0.31",
     "aiorwlock>=1.6.0",

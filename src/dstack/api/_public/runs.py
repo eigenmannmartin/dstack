@@ -98,7 +98,8 @@ class Run(ABC):
     @property
     def backend(self) -> Optional[BackendType]:
         job = self._run.jobs[0]
-        return job.job_submissions[-1].job_provisioning_data.backend
+        provisioning_data = job.job_submissions[-1].job_provisioning_data
+        return provisioning_data.backend if provisioning_data is not None else None
 
     @property
     def status(self) -> RunStatus:
@@ -328,6 +329,8 @@ class Run(ABC):
             provisioning_data = latest_job_submission.job_provisioning_data
             if provisioning_data is None:
                 raise ClientError("Failed to attach. The run is not provisioned yet.")
+            if provisioning_data.backend == BackendType.FEDERATED:
+                raise ClientError("Cannot attach to a job at a site.")
 
             ports_lock = SSHAttach.reuse_ports_lock(run_name=name)
 

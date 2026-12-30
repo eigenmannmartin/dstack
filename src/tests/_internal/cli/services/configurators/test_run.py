@@ -238,6 +238,24 @@ class TestApplyPlan:
         # The live table while waiting, then the final table
         assert [c.kwargs["verbose"] for c in get_runs_table.call_args_list] == [verbose, verbose]
 
+    def test_detaches_from_job_at_site(self, monkeypatch: pytest.MonkeyPatch):
+        run = MagicMock(status=RunStatus.RUNNING, backend=BackendType.FEDERATED)
+        api = MagicMock()
+        api.runs.apply_plan.return_value = run
+        for name in ["print_run_plan", "MultiItemStatus", "_is_ready_to_attach"]:
+            monkeypatch.setattr(run_configurator_module, name, MagicMock())
+        monkeypatch.setattr(run_configurator_module, "get_runs_table", Mock(return_value=""))
+
+        TaskConfigurator(api_client=api).apply_plan(
+            run_plan=MagicMock(current_resource=None),
+            repo=Mock(),
+            command_args=argparse.Namespace(yes=True, detach=False, verbose=False),
+            configurator_args=argparse.Namespace(max_offers=None),
+            ssh_identity_file=None,
+        )
+
+        run.attach.assert_not_called()
+
 
 class TestRenderRunSpecDiff:
     def test_diff(self):

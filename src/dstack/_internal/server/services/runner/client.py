@@ -57,8 +57,8 @@ UPLOAD_CODE_REQUEST_TIMEOUT = 60
 
 logger = get_logger(__name__)
 
-LocalAddress = Union[int, Path]
-"""A local TCP port or a Unix domain socket path the client connects to."""
+LocalAddress = Union[int, Path, httpx2.BaseTransport]
+"""A local TCP port or a Unix domain socket path the client connects to, or a transport."""
 
 
 _M = TypeVar("_M", bound=CoreModel)
@@ -199,7 +199,7 @@ class RunnerClient:
         self,
         port: Optional[int] = None,
         hostname: str = "localhost",
-        uds: Optional[PathLike] = None,
+        uds: Union[PathLike, httpx2.BaseTransport, None] = None,
     ):
         self._client = _make_client(port, hostname, uds)
 
@@ -445,7 +445,7 @@ class ShimClient:
         self,
         port: Optional[int] = None,
         hostname: str = "localhost",
-        uds: Optional[PathLike] = None,
+        uds: Union[PathLike, httpx2.BaseTransport, None] = None,
     ):
         self._client = _make_client(port, hostname, uds)
 
@@ -777,9 +777,11 @@ class ShimClient:
         return statuses
 
 
-def _make_client(port: Optional[int], hostname: str, uds: Optional[PathLike]) -> HTTPClient:
+def _make_client(
+    port: Optional[int], hostname: str, uds: Union[PathLike, httpx2.BaseTransport, None]
+) -> HTTPClient:
     """
-    Builds a client for HTTP over TCP (`port`) or over a Unix domain socket (`uds`).
+    Builds a client for HTTP over TCP (`port`), or a Unix domain socket or a transport (`uds`).
     Exactly one of the two must be specified.
     """
     if (port is None) == (uds is None):
@@ -789,7 +791,9 @@ def _make_client(port: Optional[int], hostname: str, uds: Optional[PathLike]) ->
             base_url="http://localhost",
             timeout=REQUEST_TIMEOUT,
             follow_redirects=True,
-            transport=make_uds_transport(str(uds)),
+            transport=(
+                uds if isinstance(uds, httpx2.BaseTransport) else make_uds_transport(str(uds))
+            ),
         )
     return HTTPClient(
         base_url=f"http://{hostname}:{port}",
