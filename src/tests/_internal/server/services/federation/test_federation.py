@@ -251,7 +251,8 @@ class TestRunJob:
         assert jpd.hostname is None
         slurm.update_provisioning_data.side_effect = update
         await run_async(compute.update_provisioning_data, jpd, "", "key of the hub")
-        assert (jpd.hostname, jpd.instance_type.name) == ("site.invalid", "node-2")
+        assert (jpd.hostname, jpd.internal_ip) == ("site.invalid", "127.0.0.1")
+        assert jpd.instance_type.name == "node-2"
         assert await run_async(_get_runner_version, "key of the hub", jpd, None, None) == "1.2.3"
         assert pool.connection.call_args.args[0].target.hostname == "10.0.0.2"
 

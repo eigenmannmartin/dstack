@@ -113,4 +113,5 @@ class FederatedCompute(Compute):
         if instance.is_ready:
             # The server waits for an address. Only the site has it, and connects to it.
             provisioning_data.hostname = "site.invalid"
+            provisioning_data.internal_ip = "127.0.0.1"  # Sites run single-node tasks only
             provisioning_data.ssh_port = DSTACK_RUNNER_SSH_PORT
