@@ -40,7 +40,8 @@ A run can spawn one or multiple jobs, depending on the configuration. A task tha
 - STEP 4: If the run is `TERMINATING`, `RunPipeline` marks active jobs as `TERMINATING` and assigns the corresponding `JobTerminationReason`.
 - STEP 5: Once all jobs are finished, the terminating phase of `RunPipeline` either:
   - assigns the final run status (`TERMINATED`, `DONE`, or `FAILED`), or
-  - for scheduled runs that were not stopped or aborted by the user, returns the run to `PENDING` and computes a new `next_triggered_at`.
+  - for scheduled runs that were not stopped or aborted by the user, returns the run to `PENDING` and computes a new `next_triggered_at`, or
+  - for preempted runs (`PREEMPTED`), returns the run to `PENDING` (see [Preemption](#preemption)).
 
 ### Services
 
@@ -60,6 +61,8 @@ Services' run lifecycle has some modifications:
 - The configuration enables `retry`.
 - The job termination reason is covered by `retry.on_events`.
 - The `retry.duration` is not exceeded.
+
+A preempted run waits in the queue whatever its `retry` (see [Preemption](#preemption)).
 
 ## Job's Lifecycle
 

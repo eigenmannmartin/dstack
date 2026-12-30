@@ -570,7 +570,8 @@ class JobModel(PipelineModelMixin, BaseModel):
     """
     held_instance_ids: Mapped[Optional[str]] = mapped_column(Text)
     """`held_instance_ids` is a JSON list of instances, one for each node, that a waiting job
-    holds after preempting runs on them. Runs behind it and other projects cannot use them.
+    holds after preempting runs on them. Runs behind it in its project's queue, and runs of other
+    projects without a higher priority, cannot use them.
     """
     disconnected_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime)
     """`disconnected_at` stores the first time connectivity issues were seen with the instance.
