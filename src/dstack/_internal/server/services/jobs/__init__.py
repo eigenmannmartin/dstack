@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import Dict, Iterable, List, Optional, Tuple
 from uuid import UUID
 
-import requests
+import httpx2
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -17,6 +17,7 @@ from dstack._internal.core.errors import (
 from dstack._internal.core.models.backends.base import BackendType
 from dstack._internal.core.models.common import validate_json_extra_ignore
 from dstack._internal.core.models.configurations import RunConfigurationType
+from dstack._internal.core.models.profiles import DEFAULT_STOP_DURATION
 from dstack._internal.core.models.runs import (
     ImagePullProgress,
     Job,
@@ -29,6 +30,7 @@ from dstack._internal.core.models.runs import (
     JobTerminationReason,
     RegistryAuth,
     RunSpec,
+    get_job_blocks,
 )
 from dstack._internal.core.models.volumes import Volume, VolumeMountPoint, VolumeStatus
 from dstack._internal.server import settings
@@ -43,6 +45,7 @@ from dstack._internal.server.services import events
 from dstack._internal.server.services import volumes as volumes_services
 from dstack._internal.server.services.ides import get_ide
 from dstack._internal.server.services.instances import (
+    get_instance_provisioning_data,
     get_instance_ssh_private_keys,
 )
 from dstack._internal.server.services.jobs.configurators.base import (
@@ -53,9 +56,11 @@ from dstack._internal.server.services.jobs.configurators.dev import DevEnvironme
 from dstack._internal.server.services.jobs.configurators.service import ServiceJobConfigurator
 from dstack._internal.server.services.jobs.configurators.task import TaskJobConfigurator
 from dstack._internal.server.services.logging import fmt
+from dstack._internal.server.services.offers import get_shared_instance_type
 from dstack._internal.server.services.probes import probe_model_to_probe
 from dstack._internal.server.services.runner import client
 from dstack._internal.server.services.runner.ssh import runner_ssh_tunnel
+from dstack._internal.server.services.ssh_connections.errors import PeerConnectionError
 from dstack._internal.server.services.sshproxy import (
     build_proxied_job_ssh_command,
     build_proxied_job_ssh_url_authority,
@@ -207,16 +212,20 @@ async def get_run_job_model(
     run_id: Optional[UUID],
     replica_num: int,
     job_num: int,
+    job_submission_id: Optional[UUID] = None,
 ) -> Optional[JobModel]:
     filters = [
         RunModel.project_id == project.id,
         RunModel.run_name == run_name,
-        JobModel.replica_num == replica_num,
-        JobModel.job_num == job_num,
     ]
+    if job_submission_id is not None:
+        filters.append(JobModel.id == job_submission_id)
+    else:
+        filters.append(JobModel.replica_num == replica_num)
+        filters.append(JobModel.job_num == job_num)
     if run_id is not None:
         filters.append(RunModel.id == run_id)
-    else:
+    elif job_submission_id is None:
         # Assuming run_name is unique for non-deleted runs
         filters.append(RunModel.deleted == False)
     res = await session.execute(
@@ -286,6 +295,25 @@ def get_job_runtime_data(job_model: JobModel) -> Optional[JobRuntimeData]:
     return validate_json_extra_ignore(JobRuntimeData, job_model.job_runtime_data)
 
 
+def get_job_provisioning_data_from_instance(
+    instance_model: InstanceModel, job_runtime_data: Optional[JobRuntimeData]
+) -> Optional[str]:
+    """
+    Returns the serialized copy of the instance's provisioning data to store in the job.
+    If the instance is shared, `instance_type` is replaced with the job's share of the instance.
+    """
+    blocks, total_blocks = get_job_blocks(job_runtime_data)
+    if blocks == total_blocks:
+        return instance_model.job_provisioning_data
+    job_provisioning_data = get_instance_provisioning_data(instance_model)
+    if job_provisioning_data is None:
+        return None
+    job_provisioning_data.instance_type = get_shared_instance_type(
+        job_provisioning_data.instance_type, blocks, total_blocks
+    )
+    return job_provisioning_data.model_dump_json()
+
+
 def get_extra_authorized_keys(run_spec: RunSpec) -> list[str]:
     """
     Returns the public keys, besides the project key, to authorize on a job's container.
@@ -319,14 +347,17 @@ def job_spec_updatable_in_place(old_job_spec: JobSpec, new_job_spec: JobSpec) ->
     """
     if old_job_spec == new_job_spec:
         return True
+    new_job_spec = new_job_spec.model_copy(deep=True)
+    # Only read by the server when the job's volumes are detached, so a running job never needs
+    # a redeployment for it. It can only differ for jobs submitted by older servers, which derived
+    # it from `stop_duration`: the run's `volume_detach_duration` cannot be updated.
+    new_job_spec.volume_detach_duration = old_job_spec.volume_detach_duration
     # Older servers always resolved `cpu.arch` to a specific value. Now an unset `arch` means
     # "any architecture supported by the image", so a specific value -> None change only widens
     # the requirements -- an already provisioned job still satisfies them. Without this check,
     # re-applying an unchanged configuration after a server upgrade would trigger redeployment.
-    if new_job_spec.requirements.resources.cpu.arch is not None:
-        return False
-    new_job_spec = new_job_spec.model_copy(deep=True)
-    new_job_spec.requirements.resources.cpu.arch = old_job_spec.requirements.resources.cpu.arch
+    if new_job_spec.requirements.resources.cpu.arch is None:
+        new_job_spec.requirements.resources.cpu.arch = old_job_spec.requirements.resources.cpu.arch
     return old_job_spec == new_job_spec
 
 
@@ -357,18 +388,41 @@ _job_configurator_classes = [
 _configuration_type_to_configurator_class_map = {c.TYPE: c for c in _job_configurator_classes}
 
 
-async def stop_runner(job_model: JobModel, instance_model: InstanceModel):
+def get_job_stop_duration(run_spec: RunSpec) -> Optional[int]:
     """
-    Stops the runner using a preloaded instance model.
-    `instance_model.project` must be loaded because SSH key resolution uses the project keys.
+    Returns how long, in seconds, the run's jobs have to exit after they are asked to stop,
+    before they are killed, or `None` for no limit.
+
+    The run spec should be the run's current one rather than the one the job was submitted
+    with, so that a value updated in place applies to jobs that are already running.
+    """
+    stop_duration = run_spec.merged_profile.stop_duration
+    if stop_duration is None:
+        return DEFAULT_STOP_DURATION
+    if stop_duration == "off":
+        return None
+    return stop_duration
+
+
+async def stop_runner(
+    job_model: JobModel, instance_model: InstanceModel, stop_duration: Optional[int]
+):
+    """
+    Asks the runner to stop the job, giving it `stop_duration` seconds to exit before it is
+    killed, or as long as it takes if `None`. See `get_job_stop_duration()`.
+
+    Uses a preloaded instance model. `instance_model.project` must be loaded because SSH key
+    resolution uses the project keys.
     """
     ssh_private_keys = get_instance_ssh_private_keys(instance_model)
     jpd = get_job_provisioning_data(job_model)
     if jpd is not None:
         jrd = get_job_runtime_data(job_model)
         try:
-            await run_async(_stop_runner, ssh_private_keys, jpd, jrd, job_model)
-        except client.PeerConnectionError as e:
+            await run_async(
+                _stop_runner, ssh_private_keys, jpd, jrd, job_model, job_model, stop_duration
+            )
+        except PeerConnectionError as e:
             logger.debug("%s: failed to stop runner: %s", fmt(job_model), e)
 
 
@@ -376,15 +430,16 @@ async def stop_runner(job_model: JobModel, instance_model: InstanceModel):
 def _stop_runner(
     addresses: Mapping[int, client.LocalAddress],
     job_model: JobModel,
+    stop_duration: Optional[int],
 ):
     logger.debug("%s: stopping runner", fmt(job_model))
     runner_client = client.RunnerClient.from_address(addresses[DSTACK_RUNNER_HTTP_PORT])
     try:
-        runner_client.stop(job_model.id)
+        runner_client.stop(job_model.id, stop_duration)
     except client.RunnerJobSubmissionMismatchError:
         # The runner the job was submitted to is gone, and this one runs no job of ours to stop
         logger.debug("%s: runner no longer runs the job, nothing to stop", fmt(job_model))
-    except (requests.RequestException, client.RunnerError):
+    except (httpx2.HTTPError, client.RunnerError):
         # Stopping the runner is best-effort: the job is being terminated either way.
         logger.exception("%s: failed to stop runner gracefully", fmt(job_model))
 

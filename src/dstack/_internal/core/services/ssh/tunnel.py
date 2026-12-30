@@ -27,6 +27,8 @@ SSH_DEFAULT_OPTIONS = {
     "StreamLocalBindUnlink": "yes",
     "ConnectTimeout": "3",
 }
+_VIA_MASTER_DESTINATION = "dstack-via-master.invalid"
+"""A placeholder destination for `ssh -S <socket> -W`. `.invalid` never resolves (RFC 2606)."""
 
 
 class Socket(abc.ABC):
@@ -72,6 +74,7 @@ class SSHTunnel:
         ssh_config_path: Union[PathLike, Literal["none"]] = "none",
         port: Optional[int] = None,
         ssh_proxies: Iterable[tuple[SSHConnectionParams, Optional[FilePathOrContent]]] = (),
+        via_control_sock_path: Optional[PathLike] = None,
         batch_mode: bool = False,
         background: bool = True,
     ):
@@ -83,6 +86,11 @@ class SSHTunnel:
         :param ssh_proxies: pairs of SSH connections params and optional identities,
             in order from outer to inner. If an identity is `None`, the `identity` param
             is used instead.
+        :param via_control_sock_path: The control socket of an existing master connection to
+            reach `destination` through, instead of connecting to it directly. `destination` is
+            resolved on the master's host. No new connection is made to the master's host:
+            the master forwards the stream (`ssh -S <socket> -W`). Mutually exclusive with
+            `ssh_proxies`.
         :param batch_mode: If enabled, "user interaction such as password prompts and host key
             confirmation requests will be disabled", see `ssh_config(5)`, `BatchMode`.
             Although this is probably the desired behavior in all use cases, the default value
@@ -120,6 +128,11 @@ class SSHTunnel:
                     proxy_identity, f"proxy_identity_{proxy_index}"
                 )
             self.ssh_proxies.append((proxy_params, proxy_identity_path))
+        if via_control_sock_path is not None and self.ssh_proxies:
+            raise ValueError("via_control_sock_path and ssh_proxies are mutually exclusive")
+        self.via_control_sock_path = (
+            normalize_path(via_control_sock_path) if via_control_sock_path is not None else None
+        )
         self.batch_mode = batch_mode
         self.background = background
         self._process: Optional[asyncio.subprocess.Process] = None
@@ -187,7 +200,16 @@ class SSHTunnel:
         return command
 
     def close_command(self) -> List[str]:
-        return [*self._control_command_prefix(), "-O", "exit", self.destination]
+        return [
+            *self._control_command_prefix(),
+            # If the master exits during the initial exchange, fail at once instead of connecting
+            # to `destination` directly, which takes until the timeout if it is not reachable.
+            "-o",
+            "ProxyCommand=false",
+            "-O",
+            "exit",
+            self.destination,
+        ]
 
     def update_proxy_identity(self, index: int, private_key: str) -> None:
         """Replace a proxy-hop key for the next open, keeping the current tunnel open.
@@ -282,6 +304,10 @@ class SSHTunnel:
             logger.error("Failed to close SSH tunnel in %d seconds", SSH_TIMEOUT)
             return
         if proc.returncode:
+            # The master may have exited on its own since the check above
+            if not self.check():
+                logger.debug("The ssh process has already exited")
+                return
             logger.error(
                 "Failed to close SSH tunnel, exit status: %d, output: %s",
                 proc.returncode,
@@ -310,6 +336,10 @@ class SSHTunnel:
             logger.error("Failed to close SSH tunnel in %d seconds", SSH_TIMEOUT)
             return
         if returncode:
+            # The master may have exited on its own since the check above
+            if not await self.acheck():
+                logger.debug("The ssh process has already exited")
+                return
             logger.error(
                 "Failed to close SSH tunnel, exit status: %d, output: %s",
                 returncode,
@@ -429,7 +459,7 @@ class SSHTunnel:
                 proc.kill()
             else:
                 # The launcher may have exited while a ProxyCommand child remains alive.
-                os.killpg(proc.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+                os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         await proc.wait()
@@ -441,6 +471,8 @@ class SSHTunnel:
             pass
 
     def _get_proxy_command(self) -> Optional[str]:
+        if self.via_control_sock_path is not None:
+            return self._build_via_proxy_command(self.via_control_sock_path)
         proxy_command: Optional[str] = None
         for params, identity_path in self.ssh_proxies:
             proxy_command = self._build_proxy_command(params, identity_path, proxy_command)
@@ -455,7 +487,7 @@ class SSHTunnel:
         command = [
             self.ssh_exec_path,
             "-i",
-            identity_path,
+            str(identity_path),
             "-W",
             "%h:%p",
             "-o",
@@ -477,6 +509,24 @@ class SSHTunnel:
             "-p",
             str(params.port),
             f"{params.username}@{params.hostname}",
+        ]
+        return "ProxyCommand=" + shlex.join(command)
+
+    def _build_via_proxy_command(self, control_sock_path: PathLike) -> str:
+        command = [
+            self.ssh_exec_path,
+            "-F",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-S",
+            str(control_sock_path).replace("%", "%%"),
+            "-W",
+            "%h:%p",
+            # The master's control socket ignores the destination, but ssh falls back to
+            # connecting to it directly if the master is gone. An unresolvable name makes
+            # the fallback fail instead of reaching some other host.
+            _VIA_MASTER_DESTINATION,
         ]
         return "ProxyCommand=" + shlex.join(command)
 

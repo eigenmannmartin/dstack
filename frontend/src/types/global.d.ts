@@ -4,8 +4,6 @@ declare var Tally: {
 };
 
 interface Window {
-    dataLayer?: unknown[];
-    gtag?: (...args: unknown[]) => void;
     Kapa?: { open: () => void };
 }
 
@@ -29,7 +27,6 @@ declare interface HashMap<T = any> {
 declare namespace NodeJS {
     interface ProcessEnv {
         readonly NODE_ENV: 'development' | 'production' | 'test';
-        readonly GA_MEASUREMENT_ID: string;
         readonly UI_VERSION: 'sky' | 'factory' | 'enterprise' | 'oss';
         readonly PUBLIC_URL: string;
         readonly API_URL: string;
@@ -93,4 +90,8 @@ declare module '*.module.scss' {
 declare module '*.module.sass' {
     const classes: { readonly [key: string]: string };
     export default classes;
+}
+
+interface Array<T> {
+    filter(predicate: BooleanConstructor): Exclude<T, false | 0 | '' | null | undefined>[];
 }

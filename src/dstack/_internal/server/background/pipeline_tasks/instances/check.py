@@ -5,8 +5,8 @@ from datetime import timedelta
 from typing import Optional
 
 import gpuhunt
+import httpx2
 import packaging.version
-import requests
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
@@ -19,7 +19,7 @@ from dstack._internal.core.backends.base.compute import (
     get_dstack_shim_version,
 )
 from dstack._internal.core.consts import DSTACK_SHIM_HTTP_PORT
-from dstack._internal.core.errors import ProvisioningError
+from dstack._internal.core.errors import InstancePreemptedError, NoCapacityError, ProvisioningError
 from dstack._internal.core.models.health import HealthStatus
 from dstack._internal.core.models.instances import (
     GpuDriverInfo,
@@ -42,7 +42,12 @@ from dstack._internal.server.background.pipeline_tasks.instances.common import (
     set_unreachable_update,
 )
 from dstack._internal.server.db import get_session_ctx
-from dstack._internal.server.models import InstanceHealthCheckModel, InstanceModel, ProjectModel
+from dstack._internal.server.models import (
+    InstanceHealthCheckModel,
+    InstanceModel,
+    JobModel,
+    ProjectModel,
+)
 from dstack._internal.server.schemas.instances import InstanceCheck
 from dstack._internal.server.schemas.runner import (
     ComponentInfo,
@@ -57,9 +62,11 @@ from dstack._internal.server.services.instances import (
     is_ssh_instance,
     remove_dangling_tasks_from_instance,
 )
+from dstack._internal.server.services.jobs import get_job_runtime_data
 from dstack._internal.server.services.logging import fmt
 from dstack._internal.server.services.runner import client as runner_client
 from dstack._internal.server.services.runner.ssh import runner_ssh_tunnel
+from dstack._internal.server.services.ssh_connections.errors import PeerConnectionError
 from dstack._internal.utils.common import get_current_datetime, get_or_error, run_async
 from dstack._internal.utils.logging import get_logger
 
@@ -265,18 +272,27 @@ async def _run_instance_check(
     check_instance_info: bool,
 ) -> InstanceCheck:
     ssh_private_keys = get_instance_ssh_private_keys(instance_model)
+    job = _get_single_active_job(instance_model)
     try:
         return await run_async(
             _check_instance_inner,
             ssh_private_keys,
             job_provisioning_data,
-            None,
+            get_job_runtime_data(job) if job is not None else None,
+            job,
             instance=instance_model,
             check_instance_health=check_instance_health,
             check_instance_info=check_instance_info,
         )
-    except runner_client.PeerConnectionError as e:
+    except PeerConnectionError as e:
         return InstanceCheck(reachable=False, message=f"SSH or tunnel error: {e}")
+
+
+def _get_single_active_job(instance_model: InstanceModel) -> Optional[JobModel]:
+    active_jobs = [job for job in instance_model.jobs if not job.status.is_finished()]
+    if len(active_jobs) == 1:
+        return active_jobs[0]
+    return None
 
 
 def _get_health_status_for_instance_check(
@@ -360,18 +376,27 @@ async def _process_wait_for_instance_provisioning_data(
             result.instance_update_map["job_provisioning_data"] = (
                 job_provisioning_data.model_dump_json()
             )
-        except ProvisioningError as exc:
+        except (ProvisioningError, NoCapacityError) as exc:
             logger.warning(
                 "Error while waiting for instance %s to become running: %s",
                 instance_model.name,
                 repr(exc),
             )
+            reason = InstanceTerminationReason.ERROR
+            if isinstance(exc, NoCapacityError):
+                reason = InstanceTerminationReason.NO_CAPACITY
+            elif isinstance(exc, InstancePreemptedError):
+                reason = InstanceTerminationReason.PREEMPTED
             set_status_update(
                 update_map=result.instance_update_map,
                 instance_model=instance_model,
                 new_status=InstanceStatus.TERMINATING,
-                termination_reason=InstanceTerminationReason.ERROR,
-                termination_reason_message="Error while waiting for instance to become running",
+                termination_reason=reason,
+                termination_reason_message=(
+                    "Error while waiting for instance to become running"
+                    if reason == InstanceTerminationReason.ERROR
+                    else str(exc)
+                ),
             )
         except Exception:
             logger.exception(
@@ -407,7 +432,7 @@ def _check_instance_inner(
         if check_instance_health:
             method = shim_client.get_instance_health
             instance_health_response = method()
-    except requests.RequestException as exc:
+    except httpx2.HTTPError as exc:
         template = "shim.%s(): request error: %s"
         args = (method.__func__.__name__, exc)
         logger.debug(template, *args)
@@ -448,7 +473,7 @@ def _get_gpu_driver(
     try:
         instance_info = shim_client.get_instance_info()
         return runner_client.instance_info_response_to_gpu_driver(instance_info)
-    except (requests.RequestException, runner_client.ShimError) as exc:
+    except (httpx2.HTTPError, runner_client.ShimError) as exc:
         logger.warning(
             "Instance %s: shim.get_instance_info(): request error: %s", instance_model.name, exc
         )
@@ -580,7 +605,7 @@ def _maybe_install_runner(
     try:
         shim_client.install_runner(download_url)
         return True
-    except requests.RequestException as e:
+    except httpx2.HTTPError as e:
         logger.warning("Instance %s: %s: failed to install: %s", instance_model.name, name, e)
     return False
 
@@ -634,7 +659,7 @@ def _maybe_install_shim(
     try:
         shim_client.install_shim(download_url)
         return True
-    except requests.RequestException as e:
+    except httpx2.HTTPError as e:
         logger.warning("Instance %s: %s: failed to install: %s", instance_model.name, name, e)
     return False
 

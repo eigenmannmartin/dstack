@@ -1,18 +1,22 @@
 import asyncio
 import json
 import re
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Callable, Generator, Optional
 from unittest.mock import patch
 
-import httpx2 as httpx
+import httpx2
 import openai
 import pytest
+import time_machine
 from fastapi import FastAPI
 from starlette.types import Message, Scope
 
 from dstack._internal.proxy.gateway.models import ImportedModel
 from dstack._internal.proxy.gateway.repo.repo import GatewayProxyRepo
+from dstack._internal.proxy.gateway.schemas.registry import ImportQuotas
+from dstack._internal.proxy.gateway.services.quotas import GatewayProxyQuotas
 from dstack._internal.proxy.lib.auth import BaseProxyAuthProvider
 from dstack._internal.proxy.lib.models import (
     AnyModelFormat,
@@ -20,6 +24,7 @@ from dstack._internal.proxy.lib.models import (
     OpenAIChatModelFormat,
     TGIChatModelFormat,
 )
+from dstack._internal.proxy.lib.quotas import BaseProxyQuotas
 from dstack._internal.proxy.lib.repo import BaseProxyRepo
 from dstack._internal.proxy.lib.routers.model_proxy import router
 from dstack._internal.proxy.lib.schemas.model_proxy import (
@@ -107,20 +112,28 @@ def make_model(
 
 
 def make_app(
-    repo: BaseProxyRepo, auth: BaseProxyAuthProvider, meter: Optional[ProxyTestMeter] = None
+    repo: BaseProxyRepo,
+    auth: BaseProxyAuthProvider,
+    meter: Optional[ProxyTestMeter] = None,
+    quotas: Optional[BaseProxyQuotas] = None,
 ) -> FastAPI:
     app = FastAPI()
     app.state.proxy_dependency_injector = ProxyTestDependencyInjector(
-        repo=repo, auth=auth, meter=meter
+        repo=repo, auth=auth, meter=meter, quotas=quotas
     )
     app.include_router(router, prefix="/proxy/models")
     return app
 
 
 def make_http_client(
-    repo: BaseProxyRepo, auth: BaseProxyAuthProvider, meter: Optional[ProxyTestMeter] = None
-) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=make_app(repo, auth, meter)))
+    repo: BaseProxyRepo,
+    auth: BaseProxyAuthProvider,
+    meter: Optional[ProxyTestMeter] = None,
+    quotas: Optional[BaseProxyQuotas] = None,
+) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=make_app(repo, auth, meter, quotas))
+    )
 
 
 def make_openai_client(
@@ -308,7 +321,7 @@ async def test_unauthorized_http(headers) -> None:
 
 CHAT_COMPLETIONS_URL = "http://test-host/proxy/models/test-proj/chat/completions"
 AUTH_HEADERS = {"Authorization": "Bearer token"}
-ServiceHandler = Callable[[httpx.Request], Any]
+ServiceHandler = Callable[[httpx2.Request], Any]
 
 
 @pytest.fixture
@@ -316,9 +329,9 @@ def mock_service() -> Generator[Callable[[ServiceHandler], None], None, None]:
     """Routes the requests that the proxy sends to the service to the given handler."""
     handlers: list[ServiceHandler] = []
 
-    async def get_service_replica_client(*args, **kwargs) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            transport=httpx.MockTransport(handlers[0]), base_url="http://test-service"
+    async def get_service_replica_client(*args, **kwargs) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handlers[0]), base_url="http://test-service"
         )
 
     with patch(
@@ -391,9 +404,9 @@ class TestChatCompletionsPassthrough:
         )
         requests = []
 
-        def handle(request: httpx.Request) -> httpx.Response:
+        def handle(request: httpx2.Request) -> httpx2.Response:
             requests.append(request)
-            return httpx.Response(
+            return httpx2.Response(
                 200, content=response_body, headers={"content-type": "application/json"}
             )
 
@@ -422,10 +435,78 @@ class TestChatCompletionsPassthrough:
             )
         ]
 
+    async def test_reads_large_requests_while_they_fit_in_memory_limit(self, mock_service) -> None:
+        reading, sent = [], []
+        are_uploaded, is_answered, are_all_sent = (asyncio.Event() for _ in range(3))
+
+        async def upload(name: str) -> AsyncIterator[bytes]:
+            reading.append(name)
+            yield b'{"model": "test-model", "messages": [], '
+            await are_uploaded.wait()
+            yield f'"user": "{name}"}}'.encode()
+
+        async def handle(request: httpx2.Request) -> httpx2.Response:
+            sent.append(json.loads(request.content)["user"])
+            if len(sent) == 3:
+                are_all_sent.set()
+            await is_answered.wait()
+            return httpx2.Response(200, json={})
+
+        mock_service(handle)
+        client = make_http_client(
+            await make_repo(), ProxyTestAuthProvider({"test-proj": {"token"}})
+        )
+        requests = [
+            asyncio.create_task(
+                client.post(
+                    CHAT_COMPLETIONS_URL,
+                    content=upload(f"{size} MiB"),
+                    headers={**AUTH_HEADERS, "Content-Length": str(size * 2**20)},
+                )
+            )
+            for size in (40, 24, 64)
+        ]
+        for _ in range(100):
+            await asyncio.sleep(0)
+        assert reading == ["40 MiB", "24 MiB"]
+
+        # The last request waits until the others are sent, not until they are answered.
+        are_uploaded.set()
+        await asyncio.wait_for(are_all_sent.wait(), timeout=10)
+        assert sent == ["40 MiB", "24 MiB", "64 MiB"]
+        is_answered.set()
+        assert [resp.status_code for resp in await asyncio.gather(*requests)] == [200] * 3
+
+    @patch("dstack._internal.proxy.lib.routers.model_proxy.LARGE_REQUEST_STALL_TIMEOUT", 0)
+    async def test_dead_upload_does_not_block_large_requests(self, mock_service) -> None:
+        async def upload(is_dead: bool) -> AsyncIterator[bytes]:
+            # Sent without `Content-Length`, so it takes all slots.
+            yield b'{"model": "test-model", '
+            if is_dead:
+                await asyncio.Event().wait()
+            yield b'"messages": []}'
+
+        mock_service(lambda request: httpx2.Response(200, json={}))
+        client = make_http_client(
+            await make_repo(), ProxyTestAuthProvider({"test-proj": {"token"}})
+        )
+        responses = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    client.post(
+                        CHAT_COMPLETIONS_URL, content=upload(is_dead), headers=AUTH_HEADERS
+                    )
+                    for is_dead in (True, False)
+                )
+            ),
+            timeout=10,
+        )
+        assert [resp.status_code for resp in responses] == [408, 200]
+
     async def test_passes_service_errors_through(self, mock_service) -> None:
         error = b'{"error": {"message": "Too many requests"}}'
         mock_service(
-            lambda request: httpx.Response(429, content=error, headers={"Retry-After": "7"})
+            lambda request: httpx2.Response(429, content=error, headers={"Retry-After": "7"})
         )
         auth = ProxyTestAuthProvider({"test-proj": {"token"}})
         meter = ProxyTestMeter()
@@ -439,12 +520,14 @@ class TestChatCompletionsPassthrough:
         assert resp.content == error
         assert resp.headers["Retry-After"] == "7"
         assert meter.added == []
+        # The request was forwarded, so it counts, though the model has not answered it.
+        assert meter.requests == 1
 
     async def test_json_response_to_stream_request_is_not_a_stream(self, mock_service) -> None:
         # A service that ignores `stream`
         response_body = json.dumps({"id": "1", "choices": [], "usage": usage(9, 2)}).encode()
         mock_service(
-            lambda request: httpx.Response(
+            lambda request: httpx2.Response(
                 200, content=response_body, headers={"content-type": "application/json"}
             )
         )
@@ -460,7 +543,7 @@ class TestChatCompletionsPassthrough:
 
     async def test_does_not_meter_token_counts_that_are_not_real(self, mock_service) -> None:
         response_body = b'{"choices": [], "usage": {"prompt_tokens": 9223372036854775808}}'
-        mock_service(lambda request: httpx.Response(200, content=response_body))
+        mock_service(lambda request: httpx2.Response(200, content=response_body))
         auth = ProxyTestAuthProvider({"test-proj": {"token"}})
         meter = ProxyTestMeter()
         client = make_http_client(await make_repo(), auth, meter)
@@ -492,9 +575,9 @@ class TestChatCompletionsPassthrough:
     ) -> None:
         requests = []
 
-        def handle(request: httpx.Request) -> httpx.Response:
+        def handle(request: httpx2.Request) -> httpx2.Response:
             requests.append(request)
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 content=sse(
                     chunk("Hello", usage(9, 1)),
@@ -534,7 +617,7 @@ class TestChatCompletionsPassthrough:
     ) -> None:
         # Dynamo sends the last `usage` in the last chunk with choices
         mock_service(
-            lambda request: httpx.Response(
+            lambda request: httpx2.Response(
                 200, content=sse(chunk("Hello", usage(9, 1)), chunk(" there", usage(9, 2, 4)))
             )
         )
@@ -557,7 +640,7 @@ class TestChatCompletionsPassthrough:
         # SGLang sends its `sglext` in such a chunk
         sglext = {"cached_tokens_details": {"device": 4}}
         mock_service(
-            lambda request: httpx.Response(
+            lambda request: httpx2.Response(
                 200,
                 content=sse(
                     chunk("Hello", usage(9, 1)),
@@ -603,7 +686,7 @@ class TestChatCompletionsPassthrough:
             ),
             pytest.param(
                 b"",
-                httpx.ReadError("broken"),
+                httpx2.ReadError("broken"),
                 [],
                 "Error requesting model: ReadError('broken')",
                 id="read-error",
@@ -623,7 +706,7 @@ class TestChatCompletionsPassthrough:
             if error is not None:
                 raise error
 
-        mock_service(lambda request: httpx.Response(200, content=stream()))
+        mock_service(lambda request: httpx2.Response(200, content=stream()))
         auth = ProxyTestAuthProvider({"test-proj": {"token"}})
         meter = ProxyTestMeter()
         repo = await make_repo()
@@ -648,7 +731,7 @@ class TestChatCompletionsPassthrough:
                 pass
 
     @pytest.mark.parametrize(
-        "error", [None, httpx.ReadError("broken")], ids=["service-closes-stream", "read-error"]
+        "error", [None, httpx2.ReadError("broken")], ids=["service-closes-stream", "read-error"]
     )
     async def test_stream_without_done_is_complete_if_choices_are_finished(
         self, mock_service, error: Optional[Exception]
@@ -660,7 +743,7 @@ class TestChatCompletionsPassthrough:
             if error is not None:
                 raise error
 
-        mock_service(lambda request: httpx.Response(200, content=stream()))
+        mock_service(lambda request: httpx2.Response(200, content=stream()))
         auth = ProxyTestAuthProvider({"test-proj": {"token"}})
         client = make_http_client(await make_repo(), auth, ProxyTestMeter())
         request_body = {"model": "test-model", "messages": [], "stream": True}
@@ -679,7 +762,7 @@ class TestChatCompletionsPassthrough:
             finally:
                 is_stream_closed.set()
 
-        mock_service(lambda request: httpx.Response(200, content=stream()))
+        mock_service(lambda request: httpx2.Response(200, content=stream()))
         meter = ProxyTestMeter()
         request = ASGIRequest(
             make_app(await make_repo(), ProxyTestAuthProvider({"test-proj": {"token"}}), meter),
@@ -699,7 +782,7 @@ class TestChatCompletionsPassthrough:
         is_request_received = asyncio.Event()
         is_request_cancelled = asyncio.Event()
 
-        async def handle(request: httpx.Request) -> httpx.Response:
+        async def handle(request: httpx2.Request) -> httpx2.Response:
             is_request_received.set()
             try:
                 await asyncio.Event().wait()  # the model is generating
@@ -724,7 +807,7 @@ class TestChatCompletionsPassthrough:
 
 @pytest.mark.asyncio
 async def test_imported_model_is_served_to_importer_project_members_only(mock_service) -> None:
-    mock_service(lambda request: httpx.Response(200, json={"usage": usage(9, 2)}))
+    mock_service(lambda request: httpx2.Response(200, json={"usage": usage(9, 2)}))
     auth = ProxyTestAuthProvider(
         {"importer-proj": {"importer-token"}, "exporter-proj": {"exporter-token"}}
     )
@@ -781,6 +864,107 @@ async def test_imported_model_is_served_to_importer_project_members_only(mock_se
         )
         assert resp.status_code == 403
     assert len(meter.added) == 1
+
+
+EXPORT_ID = uuid.uuid4()
+
+
+async def make_repo_with_import() -> GatewayProxyRepo:
+    """`test-proj` imports `test-model` of `exporter-proj` through the export `EXPORT_ID`."""
+    repo = GatewayProxyRepo()
+    await repo.set_project(make_project("exporter-proj"))
+    await repo.set_service(make_service("exporter-proj", "test-service"))
+    await repo.set_model(make_model("exporter-proj", "test-model", "test-service"))
+    await repo.set_import(
+        ImportedModel(
+            importer_project="test-proj",
+            export_id=EXPORT_ID.hex,
+            exporter_project="exporter-proj",
+            name="test-model",
+        )
+    )
+    return repo
+
+
+@pytest.mark.asyncio
+class TestImportedModelQuotas:
+    async def test_checks_n_then_balance_then_quotas(self, mock_service) -> None:
+        mock_service(lambda request: httpx2.Response(200, json={"usage": usage(9, 2)}))
+        auth = ProxyTestAuthProvider({"test-proj": {"token"}})
+        owner_id = make_caller("test-proj", "token").owner_id
+        import_quotas = ImportQuotas(
+            export_id=EXPORT_ID, name="test-model", priced=True, requests_per_minute=2
+        )
+        quotas = GatewayProxyQuotas()
+        quotas.set([import_quotas], owners_with_balance=[])
+        client = make_http_client(await make_repo_with_import(), auth, quotas=quotas)
+        body = {"model": "test-model", "messages": []}
+
+        with time_machine.travel(datetime(2026, 11, 20, 10, tzinfo=timezone.utc), tick=False):
+            # The owner has no balance, but `n` is checked first.
+            resp = await client.post(
+                CHAT_COMPLETIONS_URL, json={**body, "stream": True, "n": 2}, headers=AUTH_HEADERS
+            )
+            assert resp.status_code == 400
+            for _ in range(3):
+                resp = await client.post(CHAT_COMPLETIONS_URL, json=body, headers=AUTH_HEADERS)
+                assert resp.status_code == 402
+
+            # The requests stopped for the balance have taken nothing from the quotas.
+            quotas.set([import_quotas], owners_with_balance=[owner_id])
+            for _ in range(2):
+                resp = await client.post(CHAT_COMPLETIONS_URL, json=body, headers=AUTH_HEADERS)
+                assert resp.status_code == 200
+            resp = await client.post(CHAT_COMPLETIONS_URL, json=body, headers=AUTH_HEADERS)
+            assert resp.status_code == 429
+
+            # The balance is checked before the quotas.
+            quotas.set([import_quotas], owners_with_balance=[])
+            resp = await client.post(CHAT_COMPLETIONS_URL, json=body, headers=AUTH_HEADERS)
+            assert resp.status_code == 402
+
+    async def test_counts_tokens_of_stream_as_its_chunks_arrive(self, mock_service) -> None:
+        async def stream() -> AsyncIterator[bytes]:
+            yield sse(chunk("Hello", usage(9, 1, cached_tokens=4)), done=False)
+            await asyncio.Event().wait()  # the model keeps generating
+
+        mock_service(lambda request: httpx2.Response(200, content=stream()))
+        quotas = GatewayProxyQuotas()
+        quotas.set(
+            [
+                ImportQuotas(
+                    export_id=EXPORT_ID, name="test-model", priced=False, tokens_per_hour=10
+                )
+            ],
+            owners_with_balance=None,
+        )
+        app = make_app(
+            await make_repo_with_import(),
+            ProxyTestAuthProvider({"test-proj": {"token"}}),
+            quotas=quotas,
+        )
+        with time_machine.travel(datetime(2026, 11, 20, 10, tzinfo=timezone.utc), tick=False):
+            request = ASGIRequest(app, {"model": "test-model", "messages": [], "stream": True})
+            await asyncio.wait_for(request.is_body_received.wait(), timeout=10)
+
+            # The stream is not over, and its input and output tokens are counted already.
+            client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
+            resp = await client.post(
+                CHAT_COMPLETIONS_URL,
+                json={"model": "test-model", "messages": []},
+                headers=AUTH_HEADERS,
+            )
+            assert resp.status_code == 429
+            assert resp.json() == {
+                "detail": (
+                    "The project's hourly token quota for this model is used up."
+                    " It resets at 11:00 UTC."
+                )
+            }
+            assert resp.headers["Retry-After"] == "3600"
+
+        request.disconnect()
+        await asyncio.wait_for(request.wait(), timeout=10)
 
 
 @pytest.mark.asyncio

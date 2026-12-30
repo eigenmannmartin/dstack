@@ -1,7 +1,7 @@
 from datetime import timedelta
 from functools import partial
 
-import httpx
+import httpx2
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import select, update
 from sqlalchemy.orm import joinedload
@@ -11,12 +11,12 @@ from dstack._internal.core.models.runs import JobStatus, ProbeSpec
 from dstack._internal.server.db import get_db, get_session_ctx
 from dstack._internal.server.models import InstanceModel, JobModel, ProbeModel
 from dstack._internal.server.services.jobs import get_job_spec
-from dstack._internal.server.services.jobs.job_replica_http_client import (
+from dstack._internal.server.services.jobs.replica_connections.http_client import (
     get_service_replica_client,
 )
-from dstack._internal.server.services.jobs.job_replica_tunnel import SSH_CONNECT_TIMEOUT
 from dstack._internal.server.services.locking import get_locker
 from dstack._internal.server.services.logging import fmt
+from dstack._internal.server.services.ssh_targets.containers import JOB_SSH_CONNECT_TIMEOUT
 from dstack._internal.utils.common import get_current_datetime
 from dstack._internal.utils.logging import get_logger
 
@@ -121,7 +121,7 @@ async def _execute_probe(probe: ProbeModel, probe_spec: ProbeSpec) -> bool:
             )
             logger.debug("%s: probe status code: %s", fmt(probe), resp.status_code)
             return resp.is_success
-    except (SSHError, httpx.RequestError) as e:
+    except (SSHError, httpx2.RequestError) as e:
         logger.debug("%s: probe failed: %r", fmt(probe), e)
         return False
 
@@ -129,6 +129,6 @@ async def _execute_probe(probe: ProbeModel, probe_spec: ProbeSpec) -> bool:
 def _get_probe_async_processing_timeout(probe_spec: ProbeSpec) -> timedelta:
     return (
         timedelta(seconds=probe_spec.timeout)
-        + SSH_CONNECT_TIMEOUT
+        + JOB_SSH_CONNECT_TIMEOUT
         + PROCESSING_OVERHEAD_TIMEOUT  # slow db queries and other unforeseen conditions
     )

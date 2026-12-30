@@ -1,14 +1,15 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
-import { pick } from 'lodash';
+import { product } from 'product';
 
-import { Container, Header, Loader } from 'components';
+import { Container, Loader } from 'components';
 
-import { useBreadcrumbs, useNotifications } from 'hooks';
+import { useBreadcrumbs, useNotFoundPage, useNotifications } from 'hooks';
 import { getServerError } from 'libs';
 import { ROUTES } from 'routes';
 import {
+    useGetBackendBaseTypesQuery,
     // useGetBackendConfigQuery,
     useGetBackendYamlQuery,
     // useUpdateBackendMutation,
@@ -18,6 +19,7 @@ import {
 // import { BackendForm } from '../Form';
 // import { prepareBackendConfigForApi } from '../Form/helpers';
 import { YAMLForm } from '../YAMLForm';
+import { isMarketplaceConfigYaml } from '../YAMLForm/helpers';
 
 export const BackendEdit: React.FC = () => {
     const { t } = useTranslation();
@@ -35,6 +37,7 @@ export const BackendEdit: React.FC = () => {
         data: backendYamlData,
         isLoading: isLoadingYaml,
         isFetching: isFetchingYaml,
+        error: yamlError,
     } = useGetBackendYamlQuery(
         {
             projectName: paramProjectName,
@@ -44,6 +47,15 @@ export const BackendEdit: React.FC = () => {
             refetchOnMountOrArgChange: true,
         },
     );
+
+    useNotFoundPage(yamlError);
+
+    const { data: baseTypes, isLoading: isLoadingBaseTypes } = useGetBackendBaseTypesQuery(undefined, {
+        skip: !product.hasBilling,
+    });
+
+    const isOnMarketplace = !!baseTypes?.some((type) => type === paramBackendName);
+    const usesMarketplace = !!backendYamlData && isMarketplaceConfigYaml(backendYamlData.config_yaml);
 
     useBreadcrumbs([
         {
@@ -119,7 +131,7 @@ export const BackendEdit: React.FC = () => {
 
     const onApplyYamlHandler = async (backend: IBackendConfigYaml): Promise<void> => onSubmitYaml(backend);
 
-    if (isLoadingYaml || isFetchingYaml)
+    if (isLoadingYaml || isFetchingYaml || isLoadingBaseTypes)
         return (
             <Container>
                 <Loader />
@@ -127,7 +139,7 @@ export const BackendEdit: React.FC = () => {
         );
 
     return (
-        <Container header={<Header variant="h2">{t('backend.edit_backend')}</Header>}>
+        <Container>
             {/*{data && (*/}
             {/*    <BackendForm*/}
             {/*        initialValues={data}*/}
@@ -139,7 +151,11 @@ export const BackendEdit: React.FC = () => {
 
             {backendYamlData && (
                 <YAMLForm
-                    initialValues={pick(backendYamlData, 'config_yaml')}
+                    marketplaceType={isOnMarketplace ? paramBackendName : undefined}
+                    initialBilling={usesMarketplace ? 'gpu_marketplace' : 'own_cloud'}
+                    initialValues={{
+                        config_yaml: usesMarketplace ? `type: ${paramBackendName}\n` : backendYamlData.config_yaml,
+                    }}
                     loading={isBackendYamlConfigUpdating}
                     onApply={onApplyYamlHandler}
                     onSubmit={onSubmitYamlHandler}

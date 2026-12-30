@@ -1,6 +1,8 @@
 import asyncio
+import logging
 import signal
 import subprocess
+import sys
 from pathlib import Path
 from typing import NoReturn, Optional
 from unittest.mock import AsyncMock, Mock
@@ -205,6 +207,41 @@ class TestSSHTunnel:
         ]
 
     @pytest.mark.usefixtures("ssh_client_info")
+    def test_open_command_via_master(self) -> None:
+        tunnel = SSHTunnel(
+            destination="root@localhost",
+            identity=FilePath("/home/user/.ssh/id_rsa"),
+            control_sock_path="/tmp/control.sock",
+            options={},
+            port=10022,
+            via_control_sock_path="/tmp/parent/control.sock",
+        )
+        assert tunnel.open_command() == [
+            "/usr/bin/ssh",
+            "-F",
+            "none",
+            "-i",
+            "/home/user/.ssh/id_rsa",
+            "-E",
+            f"{tunnel.temp_dir.name}/tunnel.log",
+            "-N",
+            "-f",
+            "-o",
+            "ControlMaster=auto",
+            "-S",
+            "/tmp/control.sock",
+            "-p",
+            "10022",
+            "-o",
+            (
+                "ProxyCommand="
+                "/usr/bin/ssh -F none -o BatchMode=yes -S /tmp/parent/control.sock"
+                " -W %h:%p dstack-via-master.invalid"
+            ),
+            "root@localhost",
+        ]
+
+    @pytest.mark.usefixtures("ssh_client_info")
     def test_open_command_with_two_proxies(self) -> None:
         tunnel = SSHTunnel(
             destination="ubuntu@my-server",
@@ -289,7 +326,8 @@ class TestSSHTunnel:
     def test_close_command(self, sample_tunnel_with_all_params: SSHTunnel) -> None:
         command = sample_tunnel_with_all_params.close_command()
         assert " ".join(command) == (
-            "/usr/bin/ssh -F none -o BatchMode=yes -S /tmp/control.sock -O exit ubuntu@my-server"
+            "/usr/bin/ssh -F none -o BatchMode=yes -S /tmp/control.sock"
+            " -o ProxyCommand=false -O exit ubuntu@my-server"
         )
 
     def test_exec_command(self, sample_tunnel_with_all_params: SSHTunnel) -> None:
@@ -397,7 +435,8 @@ class TestSSHTunnel:
             ssh_process.kill.assert_called_once_with()
             kill_process_group.assert_not_called()
         else:
-            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+            assert sys.platform != "win32"  # The POSIX case is skipped on Windows
+            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)
             ssh_process.kill.assert_not_called()
         assert ssh_process.wait.await_count == 2
         assert not Path(foreground_tunnel.control_sock_path).exists()
@@ -463,7 +502,7 @@ class TestSSHTunnel:
         if IS_WINDOWS:
             ssh_process.kill.assert_called_once_with()
         else:
-            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)
         ssh_process.wait.assert_awaited_once_with()
         assert not Path(foreground_tunnel.control_sock_path).exists()
         with pytest.raises(SSHError, match="No foreground SSH process"):
@@ -511,7 +550,7 @@ class TestSSHTunnel:
         if IS_WINDOWS:
             ssh_process.kill.assert_called_once_with()
         else:
-            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)
         ssh_process.wait.assert_awaited_once_with()
         assert foreground_tunnel._process is None
 
@@ -533,7 +572,7 @@ class TestSSHTunnel:
             await foreground_tunnel.aopen()
 
         if not IS_WINDOWS:
-            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)
             ssh_process.kill.assert_not_called()
         else:
             ssh_process.kill.assert_called_once_with()
@@ -573,7 +612,7 @@ class TestSSHTunnel:
             ssh_process.kill.assert_called_once_with()
             kill_process_group.assert_not_called()
         else:
-            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)
             ssh_process.kill.assert_not_called()
         ssh_process.wait.assert_awaited_once_with()
         ssh_process.communicate.assert_not_called()
@@ -643,7 +682,7 @@ class TestSSHTunnel:
         if IS_WINDOWS:
             ssh_process.kill.assert_called_once_with()
         else:
-            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+            kill_process_group.assert_called_once_with(ssh_process.pid, signal.SIGKILL)
 
 
 class TestSSHTunnelControlTimeouts:
@@ -709,6 +748,41 @@ class TestSSHTunnelControlTimeouts:
         with pytest.raises(SSHError, match="did not complete"):
             await tunnel.aexec("true", timeout=0)
         assert hanging_process.killed
+
+    @pytest.mark.parametrize("ssh_exited", [False, True])
+    def test_close_logs_error_unless_ssh_exited(
+        self,
+        tunnel: SSHTunnel,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        ssh_exited: bool,
+    ) -> None:
+        def run(args, **kwargs):
+            # `ssh -O exit` fails; `ssh -O check` succeeds only if the ssh process is still there
+            returncode = 0 if "check" in args and not ssh_exited else 255
+            return subprocess.CompletedProcess(args, returncode=returncode, stdout=b"")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        with caplog.at_level(logging.ERROR):
+            tunnel.close()
+        assert bool(caplog.records) is not ssh_exited
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ssh_exited", [False, True])
+    async def test_aclose_logs_error_unless_ssh_exited(
+        self,
+        tunnel: SSHTunnel,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        ssh_exited: bool,
+    ) -> None:
+        async def arun(args, *_):
+            return (0 if "check" in args and not ssh_exited else 255), b"", b""
+
+        monkeypatch.setattr("dstack._internal.core.services.ssh.tunnel._arun", arun)
+        with caplog.at_level(logging.ERROR):
+            await tunnel.aclose()
+        assert bool(caplog.records) is not ssh_exited
 
 
 class _HangingProcess:

@@ -82,6 +82,14 @@ class GatewayError(ServerClientError):
     msg = "Gateway error"
 
 
+class JobConfigurationError(ServerClientError):
+    msg = "Job configuration error"
+
+
+class TransientJobConfigurationError(JobConfigurationError):
+    """A `JobConfigurationError` that may succeed on retry"""
+
+
 class BackendError(DstackError):
     pass
 
@@ -100,6 +108,10 @@ class NoCapacityError(ComputeError):
 
 class ProvisioningError(ComputeError):
     pass
+
+
+class InstancePreemptedError(ProvisioningError):
+    """The provider preempted the instance during provisioning."""
 
 
 class ComputeResourceNotFoundError(ComputeError):
@@ -141,6 +153,25 @@ class SkipOffer(ComputeError):
         return super().__init__(details)
 
 
+class NoCapacityAtPriceError(NoCapacityError):
+    """
+    Used by Compute.run_job and Compute.create_instance to signal that the offer has no capacity
+    at its price but can be tried at a higher price, e.g. in an availability zone
+    that costs more. Once no cheaper offer is left, the server passes the offer again
+    with `price` as the offer's price, unchanged. `price` must be higher than the offer's price:
+    otherwise the error is handled as `NoCapacityError`. An offer must have a finite number
+    of prices, since the server tries it at each of them.
+    """
+
+    def __init__(self, price: float) -> None:
+        """
+        Args:
+            price: the next price the offer can be tried at
+        """
+        self.price = price
+        return super().__init__(f"No capacity at the offer's price, the next price is {price}")
+
+
 class CLIError(DstackError):
     pass
 
@@ -175,6 +206,11 @@ class SSHPortInUseError(SSHError):
 
 class DockerRegistryError(DstackError):
     pass
+
+
+class TransientDockerRegistryError(DockerRegistryError):
+    """The registry request may succeed on retry: a connection error, a timeout,
+    a rate limit, or a server-side error."""
 
 
 class RepoError(DstackError):

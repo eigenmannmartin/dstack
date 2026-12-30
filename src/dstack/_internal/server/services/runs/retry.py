@@ -75,6 +75,10 @@ async def get_last_provisioned_job_model(
             JobModel.replica_num == replica_num,
             JobModel.job_num == job_num,
             JobModel.job_provisioning_data.is_not(None),
+            # A late stockout has provisioning data even though no VM was allocated.
+            JobModel.termination_reason.is_distinct_from(
+                JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY
+            ),
         )
         .order_by(JobModel.submission_num.desc())
         .limit(1)

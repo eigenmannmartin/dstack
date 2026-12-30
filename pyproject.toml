@@ -12,27 +12,22 @@ classifiers = [
 ]
 dependencies = [
     "pyyaml",
-    "requests",
-    "requests-unixsocket>=0.4.1",
+    "httpx2>=2.16.2",
+    "certifi",
     "typing-extensions>=4.0.0",
     "cryptography",
     "packaging",
-    "python-dateutil",
     "cachetools",
     "gitpython",
-    "jsonschema",
     "paramiko>=3.2.0",
-    "cursor",
     "rich",
     "rich-argparse",
-    "tqdm",
     "questionary>=2.0.1",
     "pydantic>=2.12",
     "websocket-client",
-    "python-multipart>=0.0.31",
     "filelock",
     "psutil",
-    "gpuhunt==0.1.38",
+    "gpuhunt==0.1.40",
     "argcomplete>=3.5.0",
     "ignore-python>=0.2.0",
     "apscheduler<4",
@@ -91,6 +86,8 @@ dstack-plugin-server = { path = "examples/plugins/example_plugin_server", editab
 [tool.ruff]
 target-version = "py311"
 line-length = 99
+# `ruff format` would otherwise reformat Python code blocks in Markdown files.
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "Q", "W", "PGH", "FLY", "S113", "PLR1722"]
@@ -102,8 +99,7 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["dstack"]
 
-[tool.pyright]
-typeCheckingMode = "standard"
+[tool.ty.src]
 include = [
     "src/dstack/plugins",
     "src/dstack/_internal/server",
@@ -114,15 +110,10 @@ include = [
     "src/tests",
 ]
 exclude = [
-    # OCI has pyright errors. Excluded rather than ignored because checking it makes pyright analyze
-    # the large OCI SDK, which is slow and takes a lot of memory. Editors still show its errors
-    "src/dstack/_internal/core/backends/oci",
-]
-ignore = [
     "src/dstack/_internal/server/migrations/versions",
 ]
 
-[tool.pytest.ini_options]
+[tool.pytest]
 testpaths = ["src/tests"]
 addopts = [
     "--disable-socket",
@@ -148,6 +139,9 @@ filterwarnings = [
     # Fail on any use of a pydantic v1 shim (`.dict()`, `parse_obj_as`, class-based `Config`, ...)
     # so they cannot creep back after the v2 migration.
     "error::pydantic.PydanticDeprecatedSince20",
+    # opentelemetry-instrumentation-logging<=0.67b1 imports the deprecated `opentelemetry._logs`.
+    # Drop when it migrates; dstack's own imports already prefer the new modules.
+    'ignore:The opentelemetry\._logs module is deprecated:DeprecationWarning:opentelemetry\.instrumentation',
 ]
 
 [tool.tox]
@@ -175,14 +169,14 @@ allowlist_externals = ["pytest"]
 [dependency-groups]
 dev = [
     "pre-commit>=4.2.0",
-    "ruff==0.12.7",  # should match .pre-commit-config.yaml
+    "ruff==0.17.6",  # should match .pre-commit-config.yaml
+    "ty==1.1.0",
     "pyinstrument>=5.0.0",
-    "kubernetes-stubs-elephant-fork>=35.0.0.post3",
     {include-group = "test"},
     {include-group = "docs"},
 ]
 test = [
-    "pytest~=8.0",
+    "pytest~=9.2",
     "pytest-asyncio>=0.25.2",
     "pytest-mock>=3.14.0",
     "pytest-httpbin>=2.1.0",
@@ -190,7 +184,6 @@ test = [
     "pytest-env>=1.1.0",
     "pytest-unordered>=0.7.0",
     "pytest-xdist>=3.6.1",
-    "requests-mock>=1.12.1",
     "time-machine>=3.5.1",
     "httpbin>=0.10.2", # indirect to make compatible with Werkzeug 3
     "openai>=2.47.0",
@@ -213,16 +206,11 @@ docs = [
 [project.optional-dependencies]
 gateway = [
     "fastapi",
-    "starlette>=0.26.0",
+    "starlette>=1.2.0",
     "uvicorn",
     # Supervise long-lived SSH children without a waiting thread for each replica.
     "uvloop>=0.18.0; sys_platform != 'win32' and platform_python_implementation != 'PyPy'",
-    "aiorwlock",
-    "aiocache",
-    "httpx>=0.28.0",
-    # Gateway authorization and requests to services need the pool cancellation and recovery
-    # fixes in httpx2 (#4338).
-    "httpx2>=2.13.1",
+    "aiorwlock>=1.6.0",
     "jinja2",
     # Always installed so that OpenTelemetry can be enabled without reinstalling the gateway.
     "opentelemetry-sdk>=1.39.0",
@@ -234,21 +222,19 @@ gateway = [
 ]
 server = [
     "fastapi",
-    "starlette>=0.26.0",
+    "starlette>=1.2.0",
     "uvicorn[standard]",
-    "aiorwlock",
-    "aiocache",
-    "httpx>=0.28.0",
-    # Requests to services need the pool cancellation and recovery fixes in httpx2 (#4338).
-    "httpx2>=2.13.1",
+    # Required by FastAPI to parse `UploadFile` form data.
+    "python-multipart>=0.0.31",
+    "aiorwlock>=1.6.0",
     "jinja2",
-    "watchfiles",
     "sqlalchemy[asyncio]>=2.0.0",
     "sqlalchemy_utils>=0.43.0",
     "alembic>=1.16.0",
     "aiosqlite",
-    "docker>=6.0.0",
     "python-dxf>=12.1.1",
+    # Used directly to handle python-dxf errors.
+    "requests",
     # sentry-sdk 3 removed APIs that the server uses (#4513).
     "sentry-sdk[fastapi]>=2.27.0,<3",
     "alembic-postgresql-enum",
@@ -293,7 +279,7 @@ verda = [
     "dstack[server]",
 ]
 kubernetes = [
-    "kubernetes",
+    "kubernetes>=37.0.0",
     "dstack[server]",
 ]
 lambda = [
@@ -310,7 +296,7 @@ oci = [
     "dstack[server]",
 ]
 nebius = [
-    "nebius>=0.6.13,<0.7",
+    "nebius>=0.6.26,<0.7",
     "dstack[server]",
 ]
 fluentbit = [
@@ -324,7 +310,7 @@ otel = [
     "opentelemetry-exporter-prometheus>=0.51b0",
     "opentelemetry-instrumentation-fastapi>=0.51b0",
     "opentelemetry-instrumentation-sqlalchemy>=0.51b0",
-    "opentelemetry-instrumentation-httpx>=0.51b0",
+    "opentelemetry-instrumentation-httpx>=0.65b0",
     "opentelemetry-instrumentation-requests>=0.51b0",
     "opentelemetry-instrumentation-system-metrics>=0.51b0",
     "opentelemetry-instrumentation-logging>=0.61b0",

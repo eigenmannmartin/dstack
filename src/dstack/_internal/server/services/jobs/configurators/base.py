@@ -15,7 +15,12 @@ from dstack._internal.core.consts import (
     DSTACK_RUN_SERVER_URL,
     DSTACK_SERVER_URL_ENV,
 )
-from dstack._internal.core.errors import DockerRegistryError, ServerClientError
+from dstack._internal.core.errors import (
+    DockerRegistryError,
+    JobConfigurationError,
+    TransientDockerRegistryError,
+    TransientJobConfigurationError,
+)
 from dstack._internal.core.models.common import RegistryAuth
 from dstack._internal.core.models.configurations import (
     DEFAULT_PROBE_INTERVAL,
@@ -38,7 +43,7 @@ from dstack._internal.core.models.configurations import (
     ServiceConfiguration,
 )
 from dstack._internal.core.models.profiles import (
-    DEFAULT_STOP_DURATION,
+    DEFAULT_VOLUME_DETACH_DURATION,
     SpotPolicy,
     UtilizationPolicy,
 )
@@ -61,6 +66,7 @@ from dstack._internal.server.services.docker import (
     apply_server_docker_defaults,
     get_image_config_and_cpu_architectures,
 )
+from dstack._internal.server.services.readiness_gates import get_readiness_gate_env
 from dstack._internal.utils import crypto
 from dstack._internal.utils.common import run_async
 from dstack._internal.utils.interpolator import InterpolatorError, VariablesInterpolator
@@ -96,7 +102,7 @@ def get_default_python_verison() -> str:
     try:
         return PythonVersion(python_version_str).value
     except ValueError:
-        raise ServerClientError(
+        raise JobConfigurationError(
             "Failed to use the system Python version. "
             f"Python {python_version_str} is not supported."
         )
@@ -187,7 +193,7 @@ class JobConfigurator(ABC):
                     password=interpolate(registry_auth.password),
                 )
             except InterpolatorError as e:
-                raise ServerClientError(e.args[0])
+                raise JobConfigurationError(e.args[0])
         image_name, registry_auth = apply_server_docker_defaults(image_name, registry_auth)
         image_config, cpu_architectures = await run_async(
             _get_image_config_and_cpu_architectures,
@@ -221,7 +227,7 @@ class JobConfigurator(ABC):
             privileged=self._privileged(),
             single_branch=self._single_branch(),
             max_duration=self._max_duration(),
-            stop_duration=self._stop_duration(),
+            volume_detach_duration=self._volume_detach_duration(),
             utilization_policy=self._utilization_policy(),
             registry_auth=self._registry_auth(),
             requirements=await self._requirements(jobs_per_replica, node_group),
@@ -278,7 +284,7 @@ class JobConfigurator(ABC):
 
         result = entrypoint + commands
         if not result:
-            raise ServerClientError(
+            raise JobConfigurationError(
                 "Could not determine what command to run. "
                 "Please specify either `commands` or `entrypoint` in your run configuration"
             )
@@ -340,6 +346,11 @@ class JobConfigurator(ABC):
         env = self.run_spec.configuration.env.as_dict()
         if self._dstack():
             env.setdefault(DSTACK_SERVER_URL_ENV, DSTACK_RUN_SERVER_URL)
+        replica_group_name = self.replica_group_name or DEFAULT_REPLICA_GROUP_NAME
+        for key, value in get_readiness_gate_env(
+            self.run_spec.configuration, replica_group_name
+        ).items():
+            env.setdefault(key, value)
         return env
 
     def _dstack(self) -> bool:
@@ -383,12 +394,12 @@ class JobConfigurator(ABC):
             return None
         return self.run_spec.merged_profile.max_duration
 
-    def _stop_duration(self) -> Optional[int]:
-        if self.run_spec.merged_profile.stop_duration is None:
-            return DEFAULT_STOP_DURATION
-        if self.run_spec.merged_profile.stop_duration == "off":
+    def _volume_detach_duration(self) -> Optional[int]:
+        if self.run_spec.merged_profile.volume_detach_duration is None:
+            return DEFAULT_VOLUME_DETACH_DURATION
+        if self.run_spec.merged_profile.volume_detach_duration == "off":
             return None
-        return self.run_spec.merged_profile.stop_duration
+        return self.run_spec.merged_profile.volume_detach_duration
 
     def _utilization_policy(self) -> Optional[UtilizationPolicy]:
         return self.run_spec.merged_profile.utilization_policy
@@ -563,7 +574,7 @@ def interpolate_job_volumes(
         try:
             interpolated_names = [interpolator.interpolate_or_error(n) for n in names]
         except InterpolatorError as e:
-            raise ServerClientError(e.args[0])
+            raise JobConfigurationError(e.args[0])
         job_volumes.append(
             VolumeMountPoint(
                 name=interpolated_names,
@@ -629,8 +640,12 @@ def _get_image_config_and_cpu_architectures(
         image_config, cpu_architectures = get_image_config_and_cpu_architectures(
             image, registry_auth
         )
+    except TransientDockerRegistryError as e:
+        raise TransientJobConfigurationError(_get_image_config_error_message(image, e)) from e
     except DockerRegistryError as e:
-        raise ServerClientError(
-            f"Error pulling configuration for image {image!r} from the docker registry: {e}"
-        )
+        raise JobConfigurationError(_get_image_config_error_message(image, e)) from e
     return image_config.config, cpu_architectures
+
+
+def _get_image_config_error_message(image: str, error: DockerRegistryError) -> str:
+    return f"Error pulling configuration for image {image!r} from the docker registry: {error}"

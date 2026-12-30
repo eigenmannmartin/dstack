@@ -1,8 +1,7 @@
-import asyncio
 import uuid
+from datetime import datetime
 from typing import Optional
 
-import httpx
 from pydantic import TypeAdapter
 
 from dstack._internal.core.consts import DSTACK_RUNNER_SSH_PORT
@@ -20,14 +19,18 @@ from dstack._internal.proxy.gateway.schemas.metering import (
 from dstack._internal.proxy.gateway.schemas.registry import (
     ImportListItem,
     ImportListResponse,
+    ImportMetering,
+    ImportQuotas,
     RegisterImportRequest,
     ReplicaProxyJumpKeyUpdate,
+    SetImportQuotasRequest,
     UnregisterImportRequest,
     UpdateReplicaProxyJumpKeysResponse,
 )
 from dstack._internal.proxy.gateway.schemas.services import ServiceListItem, ServiceListResponse
 from dstack._internal.proxy.gateway.schemas.state import StateSummaryResponse
 from dstack._internal.proxy.gateway.schemas.stats import ServiceStats
+from dstack._internal.utils.http import AsyncHTTPClient, make_async_uds_transport
 
 
 class GatewayClient:
@@ -45,9 +48,14 @@ class GatewayClient:
         self.base_url = "http://gateway" if uds else f"http://localhost:{port}"
         # We set large timeout because service registration can take time.
         # Consider making gateway API async to avoid long-running requests.
-        self._client = AsyncClientWrapper(
-            transport=httpx.AsyncHTTPTransport(uds=uds) if uds else None, timeout=120
+        self._client = AsyncHTTPClient(
+            transport=make_async_uds_transport(uds) if uds else None,
+            timeout=120,
+            verify=False,  # plain HTTP, no need to build an SSL context
         )
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
 
     async def register_service(
         self,
@@ -232,6 +240,59 @@ class GatewayClient:
         resp.raise_for_status()
         self.is_server_ready = True
 
+    async def register_global_import(
+        self, export_id: uuid.UUID, exporter_project: str, name: str
+    ) -> None:
+        resp = await self._client.post(
+            self._url("/api/registry/global-imports/register"),
+            json=RegisterImportRequest(
+                export_id=export_id.hex,
+                exporter_project=exporter_project,
+                name=name,
+            ).model_dump(),
+        )
+        resp.raise_for_status()
+        self.is_server_ready = True
+
+    async def unregister_global_import(self, export_id: uuid.UUID, name: str) -> None:
+        resp = await self._client.post(
+            self._url("/api/registry/global-imports/unregister"),
+            json=UnregisterImportRequest(export_id=export_id.hex, name=name).model_dump(),
+        )
+        resp.raise_for_status()
+        self.is_server_ready = True
+
+    async def set_import_quotas(
+        self,
+        quotas: list[ImportQuotas],
+        owners_with_balance: Optional[list[uuid.UUID]],
+        timeout: float,
+        metering: Optional[list[ImportMetering]] = None,
+        hour: Optional[datetime] = None,
+        last_batch_no: Optional[int] = None,
+    ) -> None:
+        """
+        Replaces the quotas of imported models on the gateway replica and, unless
+        `owners_with_balance` is `None`, its list of the users whose balance is above zero.
+        `metering` is what the gateway, all its replicas together, has metered in the UTC day
+        of `hour`, including this replica's batches up to `last_batch_no`. With it,
+        the replica counts the other replicas' requests against the quotas too.
+        A gateway that is not updated yet responds with 404.
+        """
+        resp = await self._client.post(
+            self._url("/api/registry/imports/quotas/set"),
+            json=SetImportQuotasRequest(
+                quotas=quotas,
+                owners_with_balance=owners_with_balance,
+                metering=metering,
+                hour=hour,
+                last_batch_no=last_batch_no,
+            ).model_dump(mode="json"),
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        self.is_server_ready = True
+
     async def list_imports(self) -> list[ImportListItem]:
         resp = await self._client.get(self._url("/api/registry/imports/list"))
         resp.raise_for_status()
@@ -319,11 +380,3 @@ def get_gateway_endpoint_domain(service_domain: str) -> str:
 
 def gateway_error(data: dict) -> GatewayError:
     return GatewayError(msg=data["detail"])
-
-
-class AsyncClientWrapper(httpx.AsyncClient):
-    def __del__(self):
-        try:
-            asyncio.get_running_loop().create_task(self.aclose())
-        except Exception:
-            pass

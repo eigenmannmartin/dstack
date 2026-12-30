@@ -22,7 +22,8 @@ The filename must end with `.dstack.yml` (e.g. `.dstack.yml` or `dev.dstack.yml`
 ```yaml
 type: task
 # The name is optional, if not specified, generated randomly
-name: trl-sft    
+name: trl-sft
+fleets: [my-fleet]
 
 python: 3.12
 
@@ -47,6 +48,9 @@ resources:
 ```
 
 </div>
+
+> Explicitly specify the fleets to consider for the run, either with `fleets` in the configuration
+> or `--fleet` in `dstack apply` (see [Fleets](#fleets)).
 
 To run a task, pass the configuration to [`dstack apply`](../reference/cli/dstack/apply.md):
 
@@ -342,8 +346,10 @@ priority: 50
 </div>
 
 `dstack` tries to provision runs with higher priority first.
-Note that if a high priority run cannot be scheduled,
-it does not block other runs with lower priority from scheduling.
+While a run waits or retries on `no-capacity`, runs with lower priority are not given the idle
+instances, or idle `blocks` of instances, that the run could use itself: those with
+the `resources` it requests, among the fleets and instances it may use (`fleets`, `instances`).
+Runs with lower priority can still use all other idle instances and provision new instances.
 
 #### Queue
 
@@ -354,12 +360,13 @@ at its `nodes` maximum. While it waits, the run shows the `waiting` status, and 
 to its `retry` policy and the run shows the `retrying` status.
 
 The queue is ordered by `priority`, then by submission time or, for a scheduled task, the time it was last
-triggered. A task that cannot start does not block the tasks behind it if there is capacity for them.
+triggered. A task that cannot start does not block the tasks behind it with the same `priority`, and
+the tasks with a lower `priority` can still use the idle instances it cannot use itself.
 To move a waiting task, change its `priority` and run `dstack apply` again. The `Queue` page in the UI
 shows the queue of each project.
 
 A multi-node task takes idle instances for all of its nodes at once. If there are not enough and its fleet
-cannot add the missing ones, it waits without holding any; otherwise, the missing ones are provisioned.
+cannot add the missing ones, it waits without taking any; otherwise, the missing ones are provisioned.
 With node `groups`, each group takes its instances at once, and with network volumes or `instances`,
 the nodes take instances one by one. In both cases, only the first group or node waits, and the
 others fail to start if there is no capacity for them.
@@ -367,13 +374,14 @@ others fail to start if there is no capacity for them.
 #### Preemption
 
 Set [`preemptible`](../reference/dstack.yml/task.md#preemptible) to `true` to let waiting tasks ahead in the
-queue stop the task and take its instances, e.g. so that small tasks can use idle instances while a multi-node
-task waits for enough of them.
+queue stop the task and take its instances, e.g. so that small tasks with the same `priority` can use idle
+instances while a multi-node task waits for enough of them.
 
 A waiting task preempts `preemptible` tasks of the same project that have a lower `priority`, or the same
 `priority` and a later submission. It preempts as few tasks as it needs, the lowest `priority` and the latest
 submitted first, and holds their instances while they stop, so that the tasks behind it cannot take them.
-A preempted task goes back to the queue, keeps its place, and waits there whatever its `retry` policy.
+A preempted task is stopped as with `dstack stop`, within its `stop_duration`. It goes back to the queue,
+keeps its place, and waits there whatever its `retry` policy.
 
 ??? info "Limitations"
     - A task only preempts other tasks if its fleets cannot add the instances it needs
@@ -948,14 +956,17 @@ If vendor is omitted, `dstack` infers it from the model or defaults to `nvidia`.
     If you are using parallel communicating processes (e.g., dataloaders in PyTorch), you may need to configure 
     `shm_size`, e.g. set it to `24GB`.
 
-> If you’re unsure which offers (hardware configurations) are available from the configured backends, use the
-> [`dstack offer`](../reference/cli/dstack/offer.md#list-gpu-offers) command to list them.
+> To inspect offers (hardware configurations) available through the fleets you are considering for the run,
+> use [`dstack offer`](../reference/cli/dstack/offer.md#fleet-offers) with `--fleet NAME` (repeatable).
 
 
 ### Spot policy
 
 By default, `dstack` uses on-demand instances. However, you can change that
 via the [`spot_policy`](../reference/dstack.yml/task.md#spot_policy) property. It accepts `spot`, `on-demand`, and `auto`.
+
+On `aws` and `nebius`, the price of a spot instance can change while it runs.
+Set [`max_price`](../reference/dstack.yml/task.md#max_price) if you want to limit it: the instance is interrupted if its price grows above it.
 
 ### `dstack` inside `dstack`
 

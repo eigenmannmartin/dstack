@@ -2,7 +2,7 @@ import argparse
 import sys
 
 from dstack._internal.cli.commands import APIBaseCommand
-from dstack._internal.cli.services.completion import RunNameCompleter
+from dstack._internal.cli.services.completion import RunNameCompleter, set_completer
 from dstack._internal.cli.utils.common import get_start_time
 from dstack._internal.core.errors import CLIError
 from dstack._internal.utils.logging import get_logger
@@ -39,13 +39,20 @@ class LogsCommand(APIBaseCommand):
             ),
             type=str,
         )
-        self._parser.add_argument("run_name").completer = RunNameCompleter(all=True)  # type: ignore[attr-defined]
+        set_completer(self._parser.add_argument("run_name"), RunNameCompleter(all=True))
 
     def _command(self, args: argparse.Namespace):
         super()._command(args)
         run = self.api.runs.get(args.run_name)
         if run is None:
             raise CLIError(f"Run {args.run_name} not found")
+        if not any(
+            job.job_spec.replica_num == args.replica and job.job_spec.job_num == args.job
+            for job in run._run.jobs
+        ):
+            raise CLIError(
+                f"Run {args.run_name} has no job matching replica={args.replica} job={args.job}"
+            )
 
         start_time = get_start_time(args.since)
         logs = run.logs(

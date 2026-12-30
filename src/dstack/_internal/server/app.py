@@ -34,6 +34,7 @@ from dstack._internal.server.routers import (
     gpus,
     imports,
     instances,
+    jobs,
     logs,
     metrics,
     projects,
@@ -56,7 +57,10 @@ from dstack._internal.server.services.locking import advisory_lock_ctx
 from dstack._internal.server.services.projects import get_or_create_default_project
 from dstack._internal.server.services.proxy.deps import ServerProxyDependencyInjector
 from dstack._internal.server.services.proxy.routers import service_proxy
-from dstack._internal.server.services.runner.pool import instance_connection_pool
+from dstack._internal.server.services.ssh_targets.pool import (
+    get_ssh_connection_pool,
+    start_ssh_connection_pool,
+)
 from dstack._internal.server.services.storage import init_default_storage
 from dstack._internal.server.services.users import get_or_create_admin_user
 from dstack._internal.server.settings import (
@@ -159,7 +163,7 @@ async def lifespan(app: FastAPI):
                         logger.info(
                             "Initializing the default configuration...", {"show_path": False}
                         )
-                        await server_config_manager.init_config(session=session)
+                        server_config_manager.init_config()
                         logger.info(
                             f"Initialized the default configuration at [link=file://{server_config_file_path}]{server_config_dir}[/link]",
                             {"show_path": False},
@@ -182,7 +186,7 @@ async def lifespan(app: FastAPI):
     if settings.SERVER_S3_BUCKET is not None or settings.SERVER_GCS_BUCKET is not None:
         init_default_storage()
     if settings.SERVER_SSH_POOL_ENABLED:
-        await run_async(instance_connection_pool.startup_cleanup)
+        await run_async(start_ssh_connection_pool)
     else:
         logger.info("Server SSH pool is disabled")
     scheduler = None
@@ -228,8 +232,7 @@ async def lifespan(app: FastAPI):
     await job_server_connections_pool.remove_all()
     service_conn_pool = await get_injector_from_app(app).get_service_connection_pool()
     await service_conn_pool.remove_all()
-    if settings.SERVER_SSH_POOL_ENABLED:
-        await run_async(instance_connection_pool.close_all)
+    await run_async(get_ssh_connection_pool().close)
     await get_db().engine.dispose()
     # Let checked-out DB connections close as dispose() only closes checked-in connections
     await asyncio.sleep(3)
@@ -270,6 +273,7 @@ def register_routes(app: FastAPI, statics_package: Optional[str] = "dstack._inte
     app.include_router(repos.router)
     app.include_router(runs.root_router)
     app.include_router(runs.project_router)
+    app.include_router(jobs.project_router)
     app.include_router(gpus.project_router)
     app.include_router(metrics.router)
     app.include_router(logs.router)

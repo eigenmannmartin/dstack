@@ -6,7 +6,7 @@ from typing import Optional
 
 from dstack._internal.cli.commands import APIBaseCommand
 from dstack._internal.cli.services.args import port_mapping
-from dstack._internal.cli.services.completion import RunNameCompleter
+from dstack._internal.cli.services.completion import RunNameCompleter, set_completer
 from dstack._internal.cli.services.configurators.run import (
     get_run_exit_code,
     print_finished_message,
@@ -50,7 +50,10 @@ class AttachCommand(APIBaseCommand):
             "--port",
             type=port_mapping,
             action="append",
-            help="Port mapping overrides",
+            help=(
+                "Port or mapping to forward, e.g. [code]8888[/] or [code]18888:8888[/]."
+                " Can be any container port, not only the configured ones."
+            ),
             dest="ports",
             metavar="MAPPING",
         )
@@ -73,7 +76,7 @@ class AttachCommand(APIBaseCommand):
             ),
             type=str,
         )
-        self._parser.add_argument("run_name").completer = RunNameCompleter()  # type: ignore[attr-defined]
+        set_completer(self._parser.add_argument("run_name"), RunNameCompleter())
 
     def _command(self, args: argparse.Namespace):
         super()._command(args)

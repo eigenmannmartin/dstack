@@ -86,7 +86,8 @@ class TestGetHeldInstanceIds:
             ("submitted-later", project, 10, now + timedelta(minutes=1), JobStatus.SUBMITTED),
             ("lower-priority", project, 0, now - timedelta(minutes=1), JobStatus.SUBMITTED),
             ("stopping", project, 20, now, JobStatus.TERMINATING),
-            ("other-project", other_project, 0, now, JobStatus.SUBMITTED),
+            ("other-project", other_project, 10, now + timedelta(minutes=1), JobStatus.SUBMITTED),
+            ("other-project-lower-priority", other_project, 0, now, JobStatus.SUBMITTED),
         ]:
             repo = await create_repo(
                 session=session, project_id=run_project.id, repo_name=run_name

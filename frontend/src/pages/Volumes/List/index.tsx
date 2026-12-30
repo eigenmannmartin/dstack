@@ -8,7 +8,8 @@ import { useBreadcrumbs, useCollection, useInfiniteScroll } from 'hooks';
 import { ROUTES } from 'routes';
 import { useLazyGetAllVolumesQuery } from 'services/volume';
 
-import { useColumnsDefinitions, useFilters, useVolumesDelete, useVolumesTableEmptyMessages } from './hooks';
+import { useVolumesDelete } from '../hooks/useVolumesDelete';
+import { useColumnsDefinitions, useFilters, useVolumesTableEmptyMessages } from './hooks';
 
 import styles from './styles.module.scss';
 
@@ -92,6 +93,7 @@ export const VolumeList: React.FC = () => {
                     actions={
                         <SpaceBetween size="xs" direction="horizontal">
                             <ButtonWithConfirmation
+                                variant="danger-normal"
                                 disabled={isDisabledDeleteSelected}
                                 formAction="none"
                                 onClick={deleteSelectedVolumes}

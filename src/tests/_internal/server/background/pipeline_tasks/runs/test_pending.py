@@ -7,8 +7,15 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dstack._internal.core.models.configurations import ScalingSpec, ServiceConfiguration
+from dstack._internal.core.errors import JobConfigurationError, TransientJobConfigurationError
+from dstack._internal.core.models.configurations import (
+    AnyRunConfiguration,
+    ScalingSpec,
+    ServiceConfiguration,
+    TaskConfiguration,
+)
 from dstack._internal.core.models.gateways import GatewayStatus
+from dstack._internal.core.models.instances import InstanceStatus
 from dstack._internal.core.models.resources import Range
 from dstack._internal.core.models.runs import (
     JobStatus,
@@ -17,11 +24,17 @@ from dstack._internal.core.models.runs import (
     RunTerminationReason,
 )
 from dstack._internal.server.background.pipeline_tasks.runs import RunWorker
-from dstack._internal.server.models import JobModel, ServiceRegistrationModel
+from dstack._internal.server.background.pipeline_tasks.runs.pending import (
+    PendingResult,
+    PendingRunUpdateMap,
+)
+from dstack._internal.server.models import JobModel, RunModel, ServiceRegistrationModel
 from dstack._internal.server.testing.common import (
     create_backend,
+    create_fleet,
     create_gateway,
     create_gateway_replica,
+    create_instance,
     create_job,
     create_project,
     create_repo,
@@ -29,6 +42,7 @@ from dstack._internal.server.testing.common import (
     create_user,
     get_job_provisioning_data,
     get_run_spec,
+    list_events,
 )
 from dstack._internal.utils.common import get_current_datetime
 from tests._internal.server.background.pipeline_tasks.runs.helpers import (
@@ -121,8 +135,8 @@ class TestRunPendingWorker:
             status=RunStatus.PENDING,
             resubmission_attempt=1,
         )
-        # Create a job with old last_processed_at so retry delay is met (>15s for attempt 1)
-        old_time = get_current_datetime() - timedelta(minutes=1)
+        # Create a job with old last_processed_at so retry delay is met (>1m for attempt 1)
+        old_time = get_current_datetime() - timedelta(minutes=2)
         old_job = await create_job(
             session=session,
             run=run,
@@ -153,6 +167,268 @@ class TestRunPendingWorker:
         assert new_job.status == JobStatus.SUBMITTED
         assert new_job.replica_num == old_job.replica_num
         assert new_job.submission_num == old_job.submission_num + 1
+
+    async def test_resubmits_retrying_run_before_delay_when_instance_is_released(
+        self, test_db, session: AsyncSession, worker: RunWorker
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        instance = await create_instance(
+            session=session, project=project, fleet=fleet, status=InstanceStatus.IDLE
+        )
+        # The instance is released while the run's last attempt is being processed.
+        instance.last_job_processed_at = get_current_datetime() - timedelta(seconds=5)
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            status=RunStatus.PENDING,
+            resubmission_attempt=1,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            submitted_at=get_current_datetime() - timedelta(seconds=10),
+            last_processed_at=get_current_datetime(),
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == RunStatus.SUBMITTED
+
+    async def test_skips_retrying_run_when_released_instance_is_kept_for_run_with_higher_priority(
+        self, test_db, session: AsyncSession, worker: RunWorker
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        instance = await create_instance(
+            session=session, project=project, fleet=fleet, status=InstanceStatus.IDLE
+        )
+        instance.last_job_processed_at = get_current_datetime()
+        run_with_higher_priority = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_name="run-with-higher-priority",
+            status=RunStatus.PENDING,
+            priority=50,
+            resubmission_attempt=1,
+        )
+        await create_job(
+            session=session,
+            run=run_with_higher_priority,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            last_processed_at=get_current_datetime(),
+        )
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            status=RunStatus.PENDING,
+            resubmission_attempt=1,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.FAILED_TO_START_DUE_TO_NO_CAPACITY,
+            last_processed_at=get_current_datetime() - timedelta(seconds=10),
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == RunStatus.PENDING
+
+    async def test_skips_run_retrying_on_error_when_instance_is_released(
+        self, test_db, session: AsyncSession, worker: RunWorker
+    ) -> None:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        fleet = await create_fleet(session=session, project=project)
+        instance = await create_instance(
+            session=session, project=project, fleet=fleet, status=InstanceStatus.IDLE
+        )
+        instance.last_job_processed_at = get_current_datetime()
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            status=RunStatus.PENDING,
+            resubmission_attempt=1,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.FAILED,
+            termination_reason=JobTerminationReason.CONTAINER_EXITED_WITH_ERROR,
+            last_processed_at=get_current_datetime() - timedelta(seconds=10),
+        )
+        lock_run(run)
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == RunStatus.PENDING
+
+    @pytest.mark.parametrize(
+        "configuration",
+        [
+            TaskConfiguration(image="ubuntu", commands=["echo"]),
+            ServiceConfiguration(image="ubuntu", commands=["echo"], port=80),
+        ],
+        ids=["task", "service"],
+    )
+    async def test_terminates_run_when_jobs_cannot_be_built(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: RunWorker,
+        configuration: AnyRunConfiguration,
+    ) -> None:
+        run = await self._create_resubmittable_run(session, configuration)
+
+        error_message = "Error pulling configuration for image 'ubuntu': 403 Forbidden"
+        with patch(
+            "dstack._internal.server.services.jobs.configurators.base"
+            "._get_image_config_and_cpu_architectures",
+            side_effect=JobConfigurationError(error_message),
+        ):
+            await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == RunStatus.TERMINATING
+        assert run.termination_reason == RunTerminationReason.SERVER_ERROR
+        assert run.termination_reason_message == error_message
+        assert run.lock_token is None
+        jobs = (await session.execute(select(JobModel).where(JobModel.run_id == run.id))).all()
+        assert len(jobs) == 1
+        events = await list_events(session)
+        assert any(
+            e.message
+            == "Run status changed PENDING -> TERMINATING. Termination reason: SERVER_ERROR"
+            f" ({error_message})"
+            for e in events
+        )
+
+    @pytest.mark.parametrize(
+        ("job_submission_failures", "retry_delay"),
+        [(0, "1m"), (1, "2m"), (10, "10m")],
+    )
+    async def test_delays_job_submissions_when_jobs_cannot_be_built_temporarily(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: RunWorker,
+        job_submission_failures: int,
+        retry_delay: str,
+    ) -> None:
+        run = await self._create_resubmittable_run(
+            session, TaskConfiguration(image="ubuntu", commands=["echo"])
+        )
+        run.job_submission_failures = job_submission_failures
+        run.job_submission_failed_at = get_current_datetime() - timedelta(hours=1)
+        await session.commit()
+
+        with patch(
+            "dstack._internal.server.services.jobs.configurators.base"
+            "._get_image_config_and_cpu_architectures",
+            side_effect=TransientJobConfigurationError("503 Service Unavailable"),
+        ):
+            await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        assert run.status == RunStatus.PENDING
+        assert run.termination_reason is None
+        assert run.termination_reason_message is None
+        assert run.resubmission_attempt == 1
+        assert run.job_submission_failures == job_submission_failures + 1
+        assert run.job_submission_failed_at is not None
+        assert get_current_datetime() - run.job_submission_failed_at < timedelta(minutes=1)
+        assert run.lock_token is None
+        jobs = (await session.execute(select(JobModel).where(JobModel.run_id == run.id))).all()
+        assert len(jobs) == 1
+        events = await list_events(session)
+        assert [e.message for e in events] == [
+            f"Failed to create job submissions, will retry in {retry_delay}:"
+            " 503 Service Unavailable"
+        ]
+
+    @pytest.mark.parametrize(
+        ("job_submission_failed_ago", "submitted"),
+        [(timedelta(seconds=50), False), (timedelta(seconds=70), True)],
+    )
+    async def test_waits_for_retry_delay_after_job_submission_failure(
+        self,
+        test_db,
+        session: AsyncSession,
+        worker: RunWorker,
+        job_submission_failed_ago: timedelta,
+        submitted: bool,
+    ) -> None:
+        run = await self._create_resubmittable_run(
+            session, TaskConfiguration(image="ubuntu", commands=["echo"])
+        )
+        run.job_submission_failures = 1
+        run.job_submission_failed_at = get_current_datetime() - job_submission_failed_ago
+        await session.commit()
+
+        await worker.process(run_to_pipeline_item(run))
+
+        await session.refresh(run)
+        jobs = (await session.execute(select(JobModel).where(JobModel.run_id == run.id))).all()
+        if submitted:
+            assert run.status == RunStatus.SUBMITTED
+            assert run.job_submission_failures == 0
+            assert run.job_submission_failed_at is None
+            assert len(jobs) == 2
+        else:
+            assert run.status == RunStatus.PENDING
+            assert run.job_submission_failures == 1
+            assert len(jobs) == 1
+
+    async def _create_resubmittable_run(
+        self, session: AsyncSession, configuration: AnyRunConfiguration
+    ) -> RunModel:
+        project = await create_project(session=session)
+        user = await create_user(session=session)
+        repo = await create_repo(session=session, project_id=project.id)
+        run = await create_run(
+            session=session,
+            project=project,
+            repo=repo,
+            user=user,
+            run_spec=get_run_spec(repo_id=repo.name, configuration=configuration),
+            status=RunStatus.PENDING,
+            resubmission_attempt=1,
+        )
+        await create_job(
+            session=session,
+            run=run,
+            status=JobStatus.FAILED,
+            last_processed_at=get_current_datetime() - timedelta(hours=1),
+        )
+        lock_run(run)
+        await session.commit()
+        return run
 
     async def test_resubmission_deletes_superseded_no_capacity_submissions(
         self, test_db, session: AsyncSession, worker: RunWorker
@@ -244,11 +520,6 @@ class TestRunPendingWorker:
         await session.commit()
         item = run_to_pipeline_item(run)
         new_lock_token = uuid.uuid4()
-
-        from dstack._internal.server.background.pipeline_tasks.runs.pending import (
-            PendingResult,
-            PendingRunUpdateMap,
-        )
 
         async def intercept_process(context):
             # Change the lock token to simulate concurrent modification

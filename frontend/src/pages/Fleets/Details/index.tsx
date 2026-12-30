@@ -11,7 +11,7 @@ enum CodeTab {
     Inspect = 'inspect',
 }
 
-import { useBreadcrumbs } from 'hooks';
+import { useBreadcrumbs, useNotFoundPage } from 'hooks';
 import { ROUTES } from 'routes';
 import { useGetFleetDetailsQuery } from 'services/fleet';
 
@@ -28,7 +28,7 @@ export const FleetDetails: React.FC = () => {
 
     const { deleteFleets, isDeleting } = useDeleteFleet();
 
-    const { data } = useGetFleetDetailsQuery(
+    const { data, error } = useGetFleetDetailsQuery(
         {
             projectName: paramProjectName,
             fleetId: paramFleetId,
@@ -37,6 +37,8 @@ export const FleetDetails: React.FC = () => {
             refetchOnMountOrArgChange: true,
         },
     );
+
+    useNotFoundPage(error);
 
     useBreadcrumbs([
         {
@@ -77,7 +79,7 @@ export const FleetDetails: React.FC = () => {
                         title={data?.name}
                         actionButtons={
                             <>
-                                <Button onClick={deleteClickHandle} disabled={isDisabledDeleteButton}>
+                                <Button variant="danger-normal" onClick={deleteClickHandle} disabled={isDisabledDeleteButton}>
                                     {t('common.delete')}
                                 </Button>
                             </>

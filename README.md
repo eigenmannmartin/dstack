@@ -23,8 +23,13 @@ It streamlines development, training, and inference, and is compatible with any 
 `dstack` supports `NVIDIA`, `AMD`, `Google TPU`, and `Tenstorrent` accelerators out of the box.
 
 ## Latest news ✨
+- [2026/12] [dstack 0.22.13: Guaranteed run priority](https://github.com/dstackai/dstack/releases/tag/0.22.13)
+- [2026/11] [dstack 0.22.8: Kubernetes MIG](https://github.com/dstackai/dstack/releases/tag/0.22.8)
+- [2026/10] [dstack 0.22.6: Orphaned resource cleanup](https://github.com/dstackai/dstack/releases/tag/0.22.6)
+- [2026/08] [dstack 0.21.2: Node groups](https://github.com/dstackai/dstack/releases/tag/0.21.2)
 - [2026/08] [dstack 0.21.0: Pydantic v2, Gateway replicas](https://github.com/dstackai/dstack/releases/tag/0.21.0)
 - [2026/07] [dstack 0.20.29: Presets — agent-driven inference optimization](https://dstack.ai/docs/concepts/presets/)
+- [2026/07] [dstack 0.20.28: OpenTelemetry integration](https://github.com/dstackai/dstack/releases/tag/0.20.28)
 - [2026/07] [dstack 0.20.27: Slurm backend](https://github.com/dstackai/dstack/releases/tag/0.20.27)
 - [2026/05] [dstack 0.20.21: Kubernetes multiple clusters](https://github.com/dstackai/dstack/releases/tag/0.20.21)
 - [2026/05] [dstack 0.20.20: NVIDIA Dynamo integration](https://github.com/dstackai/dstack/releases/tag/0.20.20)
@@ -35,8 +40,8 @@ It streamlines development, training, and inference, and is compatible with any 
 ## How does it work?
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://dstack.ai/static-assets/static-assets/images/dstack-architecture-diagram-dark.svg"/>
-  <img src="https://dstack.ai/static-assets/static-assets/images/dstack-architecture-diagram.svg" width="750" />
+  <source media="(prefers-color-scheme: dark)" srcset="https://dstack.ai/static-assets/static-assets/images/dstack-architecture-diagram-v13-dark.svg"/>
+  <img src="https://dstack.ai/static-assets/static-assets/images/dstack-architecture-diagram-v13.svg" width="750" />
 </picture>
 
 ### Launch the server

@@ -16,12 +16,13 @@ import {
     SideNavigation,
     Tabs,
     TopNavigation,
+    TopNavigationProps,
     UserAvatar,
 } from 'components';
 
 import { DISCORD_URL, DOCS_URL } from 'consts';
 import { useAppDispatch, useAppSelector } from 'hooks';
-import { goToUrl } from 'libs';
+import { askAi, goToUrl } from 'libs';
 import { ROUTES } from 'routes';
 import { useGetServerInfoQuery } from 'services/server';
 
@@ -40,7 +41,6 @@ import {
 import { selectConfirmationDialogs } from '../../components/ConfirmationDialog/slice';
 import { AnnotationContext } from './AnnotationContext';
 import { useSideNavigation } from './hooks';
-import { TallyComponent } from './Tally';
 import { DarkThemeIcon, LightThemeIcon } from './themeIcons';
 import { TutorialPanel } from './TutorialPanel';
 
@@ -139,11 +139,6 @@ const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
     const ThemeIcon = THEME_ICON_MAP[systemMode];
 
-    const askAi = () => {
-        window.document.body.focus();
-        window?.Kapa?.open();
-    };
-
     return (
         <AnnotationContext>
             <HeaderPortal>
@@ -154,52 +149,54 @@ const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
                             href: '/',
                             logo: { src: logo, alt: 'Dstack logo' },
                         }}
-                        utilities={[
-                            {
-                                type: 'button',
-                                text: t('common.docs'),
-                                external: true,
-                                onClick: () => goToUrl(DOCS_URL, true),
-                            },
-                            {
-                                type: 'button',
-                                text: t('common.discord'),
-                                external: true,
-                                onClick: () => goToUrl(DISCORD_URL, true),
-                            },
-                            {
-                                href: 'theme-button',
-                                type: 'button',
-                                iconSvg: <ThemeIcon />,
-                                onClick: onChangeSystemModeToggle,
-                            },
-                            product.isSky && {
-                                type: 'button',
-                                iconName: 'gen-ai',
-                                text: t('common.ask_ai'),
-                                title: t('common.ask_ai'),
-                                onClick: askAi,
-                            },
-                            product.isSky && {
-                                type: 'button',
-                                iconName: 'support',
-                                title: t('common.tutorial_other'),
-                                onClick: toggleTutorialPanel,
-                            },
-                            {
-                                'data-class': 'user-menu',
-                                type: 'menu-dropdown',
-                                text: (
-                                    <div className={styles.userAvatar}>
-                                        <UserAvatar userName={userName} size={40} />
-                                    </div>
-                                ),
-                                items: profileActions,
-                                // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-                                // @ts-ignore
-                                onItemFollow: onFollowHandler,
-                            },
-                        ].filter(Boolean)}
+                        utilities={
+                            [
+                                {
+                                    type: 'button',
+                                    text: t('common.docs'),
+                                    external: true,
+                                    onClick: () => goToUrl(DOCS_URL, true),
+                                },
+                                {
+                                    type: 'button',
+                                    text: t('common.discord'),
+                                    external: true,
+                                    onClick: () => goToUrl(DISCORD_URL, true),
+                                },
+                                {
+                                    href: 'theme-button',
+                                    type: 'button',
+                                    iconSvg: <ThemeIcon />,
+                                    onClick: onChangeSystemModeToggle,
+                                },
+                                product.isSky && {
+                                    type: 'button',
+                                    iconName: 'gen-ai',
+                                    text: t('common.ask_ai'),
+                                    title: t('common.ask_ai'),
+                                    onClick: askAi,
+                                },
+                                product.isSky && {
+                                    type: 'button',
+                                    iconName: 'support',
+                                    title: t('common.tutorial_other'),
+                                    onClick: toggleTutorialPanel,
+                                },
+                                {
+                                    'data-class': 'user-menu',
+                                    type: 'menu-dropdown',
+                                    text: (
+                                        <div className={styles.userAvatar}>
+                                            <UserAvatar userName={userName} size={40} />
+                                        </div>
+                                    ),
+                                    items: profileActions,
+                                    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+                                    // @ts-ignore
+                                    onItemFollow: onFollowHandler,
+                                },
+                            ].filter(Boolean) as TopNavigationProps.Utility[]
+                        }
                     />
                 </div>
             </HeaderPortal>
@@ -254,8 +251,6 @@ const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
                 toolsWidth={330}
                 onToolsChange={onChangeToolHandler}
             />
-
-            {product.isSky && <TallyComponent />}
 
             {confirmationDialogs.map(({ uuid, ...props }) => (
                 <ConfirmationDialog key={uuid} {...props} visible />

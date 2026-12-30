@@ -69,6 +69,11 @@ There are two ways to configure AWS: using an access key or using the default cr
     
     </div>
 
+Hyderabad (`ap-south-2`) and Jakarta (`ap-southeast-3`) are also supported. These are
+[opt-in AWS regions](https://docs.aws.amazon.com/accounts/latest/reference/manage-acct-regions.html):
+enable them in your AWS account, then add them to the backend's `regions` list.
+They are not included when `regions` is omitted.
+
 ??? info "Required permissions"
     The following AWS policy permissions are sufficient for `dstack` to work:
 
@@ -608,6 +613,9 @@ gcloud projects list --format="json(projectId)"
     compute.regionTargetHttpsProxies.use
     ```
 
+    Grant `compute.zoneOperations.list` to let `dstack` detect Spot preemptions during VM startup
+    and apply an `interruption` retry policy.
+
     If you plan to use TPUs, additional permissions are required:
 
     ```
@@ -964,6 +972,7 @@ projects:
     * `regions` - read
     * `sizes` - read
     * `ssh_key` - create, read, update, delete
+    * `tag` - create, read (optional, needed for orphan cleanup)
 
 
 ### Digital Ocean
@@ -998,6 +1007,7 @@ projects:
     * `regions` - read
     * `sizes` - read
     * `ssh_key` - create, read, update,delete
+    * `tag` - create, read (optional, needed for orphan cleanup)
 
 ### Hot Aisle
 
@@ -1655,6 +1665,11 @@ projects:
     * Private images: `write:registries` and `delete:registries`
     * Creating volumes: `read:volumes`, `write:volumes`, and `delete:volumes`
     * Registering existing volumes: `read:volumes`
+
+!!! warning "Limitations"
+    Runs using the Daytona backend are limited to approximately 24 hours. After that,
+    `dstack` terminates the instance, and the run fails by default. With `retry: true`,
+    `dstack` resubmits the run.
 
 ### Lium
 

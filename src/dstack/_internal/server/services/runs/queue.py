@@ -86,8 +86,9 @@ async def get_held_instance_ids(
     run_model: Optional[RunModel],
 ) -> list[uuid.UUID]:
     """
-    Returns instances held for runs ahead of the run in the queue and for runs of other projects,
-    or all held instances if the run is not submitted yet (`run_model` is `None`).
+    Returns instances held for runs ahead of the run in the queue and for runs of other projects
+    without a lower priority, or all held instances if the run is not submitted yet
+    (`run_model` is `None`).
     """
     res = await session.execute(
         select(JobModel.held_instance_ids, RunModel)
@@ -107,6 +108,8 @@ async def get_held_instance_ids(
                 holder.project_id == project_id
                 and get_queue_key(run_model) < get_queue_key(holder)
             )
+            # As in `services/runs/priority.py`, a higher priority goes first in every project.
+            or run_model.priority > holder.priority
         ):
             continue
         held_instance_ids.extend(load_held_instance_ids(held))

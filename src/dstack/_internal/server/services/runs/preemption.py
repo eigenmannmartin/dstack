@@ -18,6 +18,7 @@ from dstack._internal.core.models.runs import (
     RunSpec,
     RunStatus,
     RunTerminationReason,
+    get_job_blocks,
 )
 from dstack._internal.server.db import get_db
 from dstack._internal.server.models import (
@@ -225,6 +226,7 @@ async def preempt_runs(
         )
         for run_model in res.scalars().all():
             run_model.termination_reason = RunTerminationReason.PREEMPTED
+            run_model.termination_reason_message = None
             switch_run_status(session, run_model, RunStatus.TERMINATING)
             run_model.skip_min_processing_interval = True
             events.emit(
@@ -392,8 +394,7 @@ def _get_instance_capacity(
         run_model = run_models_by_id.get(job_model.run_id)
         if run_model is None or job_model.status.is_finished():
             continue
-        jrd = get_job_runtime_data(job_model)
-        blocks = jrd.offer.blocks if jrd is not None and jrd.offer is not None else 1
+        blocks, _ = get_job_blocks(get_job_runtime_data(job_model))
         if job_model.status == JobStatus.TERMINATING or run_model.status == RunStatus.TERMINATING:
             capacity.free_blocks += blocks
             capacity.stopping_run_ids.add(run_model.id)

@@ -4,12 +4,11 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
-from httpx import HTTPStatusError
+from httpx2 import HTTPStatusError
 from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import (
     InstrumentedAttribute,
-    aliased,
     joinedload,
     load_only,
     raiseload,
@@ -31,6 +30,7 @@ from dstack._internal.proxy.gateway.schemas.registry import (
     ReplicaProxyJumpKeyUpdate,
 )
 from dstack._internal.proxy.gateway.schemas.services import ServiceListItem
+from dstack._internal.proxy.gateway.schemas.state import StateSummaryResponse
 from dstack._internal.server import settings
 from dstack._internal.server.background.pipeline_tasks.base import (
     Fetcher,
@@ -48,11 +48,8 @@ from dstack._internal.server.background.pipeline_tasks.base import (
 from dstack._internal.server.db import get_db, get_session_ctx
 from dstack._internal.server.models import (
     BackendModel,
-    ExportedModelModel,
-    ExportModel,
     GatewayModel,
     GatewayReplicaModel,
-    ImportModel,
     InstanceModel,
     JobModel,
     ProjectModel,
@@ -64,9 +61,9 @@ from dstack._internal.server.services import events
 from dstack._internal.server.services import gateways as gateways_services
 from dstack._internal.server.services.backends import cache as backends_cache
 from dstack._internal.server.services.exported_models import (
-    can_serve_importer_projects,
+    GatewayImportedModel,
+    get_gateway_imported_models,
     get_running_service_filters,
-    get_service_model,
 )
 from dstack._internal.server.services.exports import are_exports_enabled
 from dstack._internal.server.services.gateways import (
@@ -539,6 +536,7 @@ async def _process_provisioning_item(item: GatewayReplicaPipelineItem):
             GatewayReplicaModel.instance_id,
             GatewayReplicaModel.backend_id,
             GatewayReplicaModel.configuration,
+            GatewayReplicaModel.region,
         ],
         gateway_fields=_GATEWAY_FIELDS_MIN
         + [
@@ -563,13 +561,35 @@ async def _process_provisioning_item(item: GatewayReplicaPipelineItem):
     if _is_legacy_aws_acm_gateway_with_pending_migration(gateway_model):
         await _commit_update(item, replica_model, update_map={})
         return
-    error = await _connect_to_gateway_replica(replica_model)
-    if error is not None:
+    connection, error = await _connect_to_gateway_replica(replica_model)
+    if connection is None:
         await _commit_update(
             item,
             replica_model,
             _GatewayReplicaUpdateMap(
                 status=GatewayReplicaStatus.TERMINATING, status_message=error, active=False
+            ),
+        )
+        return
+
+    # Sync before the replica gets traffic from the load balancer, so that it serves
+    # all services from the start. Fatal, like the other provisioning steps.
+    replica_state = await _get_gateway_replica_state(connection, replica_model)
+    state_sync = None
+    if replica_state is not None:
+        # Before the first sync, see `register_process_running_gateway_replica_hook`.
+        await _run_process_running_gateway_replica_hooks(replica_model, connection)
+        state_sync = await _sync_gateway_replica_state(
+            connection, gateway_model, replica_model, replica_state
+        )
+    if state_sync is None:
+        await _commit_update(
+            item,
+            replica_model,
+            _GatewayReplicaUpdateMap(
+                status=GatewayReplicaStatus.TERMINATING,
+                status_message="Failed to sync gateway replica state",
+                active=False,
             ),
         )
         return
@@ -588,11 +608,15 @@ async def _process_provisioning_item(item: GatewayReplicaPipelineItem):
             )
             return
 
-    await _commit_update(
-        item,
-        replica_model,
-        _GatewayReplicaUpdateMap(status=GatewayReplicaStatus.RUNNING, active=True),
-    )
+    async with get_session_ctx() as session:
+        if not await _apply_update(
+            session,
+            item,
+            replica_model,
+            _GatewayReplicaUpdateMap(status=GatewayReplicaStatus.RUNNING, active=True),
+        ):
+            return
+        await _save_state_sync(session, replica_model, state_sync)
 
 
 async def _register_replica_with_load_balancer(
@@ -627,8 +651,10 @@ async def _register_replica_with_load_balancer(
     return None
 
 
-async def _connect_to_gateway_replica(gateway_replica: GatewayReplicaModel) -> Optional[str]:
-    """Returns an error message on failure, None on success."""
+async def _connect_to_gateway_replica(
+    gateway_replica: GatewayReplicaModel,
+) -> tuple[Optional[GatewayConnection], Optional[str]]:
+    """Returns the connection on success, or `None` and an error message on failure."""
     logger.debug("%s: connecting to gateway replica", fmt(gateway_replica))
     # TODO: do only one connection/configuration attempt per pipeline tick.
     # Blocking on connect_to_gateway_replica_with_retry and wait_for_gateway_replica_app now has
@@ -638,14 +664,14 @@ async def _connect_to_gateway_replica(gateway_replica: GatewayReplicaModel) -> O
     # - only one server replica is processing the gateway replica
     connection = await gateways_services.connect_to_gateway_replica_with_retry(gateway_replica)
     if connection is None:
-        return "Failed to connect to gateway replica"
+        return None, "Failed to connect to gateway replica"
     try:
         await gateways_services.wait_for_gateway_replica_app(connection)
     except Exception:
         logger.exception("%s: gateway replica app is not available", fmt(gateway_replica))
-        return "Gateway replica app is not available"
+        return None, "Gateway replica app is not available"
     logger.info("%s: gateway replica connected", fmt(gateway_replica))
-    return None
+    return connection, None
 
 
 async def _process_running_item(item: GatewayReplicaPipelineItem):
@@ -685,125 +711,21 @@ async def _process_running_item(item: GatewayReplicaPipelineItem):
         logger.warning("%s: failed to connect to gateway: %s", fmt(replica_model), e)
         await _commit_update(item, replica_model, update_map={})
         return
-    async with connection.client() as client:
-        try:
-            state_summary = await client.get_state_summary()
-            if state_summary is not None:
-                currently_registered_services = state_summary.services
-            else:
-                currently_registered_services = await client.list_services()
-        except Exception as e:
-            if isinstance(e, HTTPStatusError) and e.response.status_code == 404:
-                logger.warning(
-                    (
-                        "%s: got error 404 when listing services, which indicates a"
-                        " pre-0.21.0 gateway. Skipping state sync until the gateway is updated"
-                    ),
-                    fmt(replica_model),
-                )
-            else:
-                logger.warning("%s: failed to get gateway state: %r", fmt(replica_model), e)
-            await _commit_update(item, replica_model, update_map={})
-            return
-        # Imports are synced only where exports are enabled.
-        currently_registered_imports = None
-        if are_exports_enabled():
-            currently_registered_imports = await _list_imports(client, replica_model)
+    replica_state = await _get_gateway_replica_state(connection, replica_model)
+    if replica_state is None:
+        await _commit_update(item, replica_model, update_map={})
+        return
     await _run_process_running_gateway_replica_hooks(replica_model, connection)
-    if state_summary is not None:
-        try:
-            config_submitted = await _sync_gateway_config(
-                connection, gateway_model, replica_model, state_summary.config_hash
-            )
-        except Exception as e:
-            logger.warning("%s: failed to submit gateway config: %r", fmt(replica_model), e)
-            # Do not attempt service registration in this pipeline tick - we failed to submit the
-            # config, so the gateway may attempt to request certificates from the wrong ACME server
-            await _commit_update(item, replica_model, update_map={})
-            return
-        if config_submitted and state_summary.config_hash is not None:
-            # Do nothing else in this pipeline tick - the gateway app may be temporarily down
-            # if the OTel config has changed.
-            await _commit_update(item, replica_model, update_map={})
-            return
-    run_filters = (RunModel.gateway_id == gateway_model.id, *get_running_service_filters())
-    job_filters = (JobModel.status == JobStatus.RUNNING, JobModel.registered == True)
-    run_fields: list[InstrumentedAttribute[Any]] = [RunModel.id]
-    if currently_registered_imports is not None:
-        # The imports that the replica should have follow from the models of its services.
-        run_fields += [RunModel.project_id, RunModel.service_spec]
-    stmt = (
-        select(RunModel)
-        .where(*run_filters)
-        .options(
-            load_only(*run_fields),
-            joinedload(RunModel.jobs).load_only(JobModel.id, JobModel.instance_id),
-            with_loader_criteria(JobModel, and_(*job_filters)),
-        )
+    state_sync = await _sync_gateway_replica_state(
+        connection, gateway_model, replica_model, replica_state
     )
-    async with get_session_ctx() as session:
-        res = await session.execute(stmt)
-        expected_runs = res.scalars().unique().all()
-        # Fetch SSH connection data once per instance, not once per service replica.
-        # Cloud instances have no remote_connection_info and return no key data.
-        res = await session.execute(
-            select(InstanceModel.id, InstanceModel.remote_connection_info).where(
-                InstanceModel.remote_connection_info.is_not(None),
-                InstanceModel.id.in_(
-                    select(JobModel.instance_id)
-                    .join(RunModel, JobModel.run_id == RunModel.id)
-                    .where(*run_filters, *job_filters)
-                ),
-            )
-        )
-        instance_connection_info = res.all()
-        expected_imports: set[_ImportRef] = set()
-        if currently_registered_imports is not None:
-            expected_imports = await _get_expected_imports(session, gateway_model, expected_runs)
-
-    # Parse keys and compare gateway state without holding a DB connection.
-    instance_proxy_jump_public_keys = {}
-    for instance_id, connection_info in instance_connection_info:
-        rci = validate_json_extra_ignore(RemoteConnectionInfo, get_or_error(connection_info))
-        if rci.ssh_proxy is not None:
-            key = get_or_error(rci.ssh_proxy_keys)[0]
-            public_key = " ".join(key.public.split()[:2])
-            # Existing API requests may provide only the private key.
-            if not public_key:
-                public_key = await run_async(
-                    ssh_utils.get_public_key_from_private_key, get_or_error(key.private)
-                )
-            instance_proxy_jump_public_keys[instance_id] = public_key
-    plan = _plan_state_sync(
-        currently_registered=currently_registered_services,
-        expected=expected_runs,
-        instance_proxy_jump_public_keys=instance_proxy_jump_public_keys,
-        currently_registered_imports=currently_registered_imports,
-        expected_imports=expected_imports,
-    )
-    async with get_session_ctx() as session:
-        run_models_by_id, job_models_by_id = await _load_runs_and_jobs_for_state_sync(
-            session, plan
-        )
-
-    sync_result = await _perform_state_sync(
-        connection, gateway_model, replica_model, run_models_by_id, job_models_by_id, plan
-    )
-
+    if state_sync is None:
+        await _commit_update(item, replica_model, update_map={})
+        return
     async with get_session_ctx() as session:
         if not await _apply_update(session, item, replica_model, update_map={}):
             return
-        reconcile_records_result = await _reconcile_registration_records(
-            session, replica_model, currently_registered_services, sync_result
-        )
-        await _emit_state_sync_events(
-            session,
-            replica_model,
-            run_models_by_id,
-            job_models_by_id,
-            sync_result,
-            reconcile_records_result,
-        )
+        await _save_state_sync(session, replica_model, state_sync)
 
 
 _PROCESS_RUNNING_GATEWAY_REPLICA_HOOKS: list[
@@ -815,8 +737,13 @@ def register_process_running_gateway_replica_hook(
     func: Callable[[uuid.UUID, GatewayConnection], Awaitable[None]],
 ):
     """
-    Registers `func` to be called with the ID of a running gateway replica and the connection
-    to it each time `GatewayReplicaPipeline` processes the replica and the replica responds.
+    Registers `func` to be called each time `GatewayReplicaPipeline` processes a gateway replica
+    that is running or being provisioned, if the replica responds. `func` gets the ID
+    of the replica and the connection to it.
+    For a replica that is being provisioned, `func` is called before the replica's services
+    and imports are registered for the first time, so that a new replica has
+    what `func` gives it before it serves them.
+    The registered functions are called in the order they were registered.
 
     The pipeline keeps the replica locked during the call, so server replicas do not call `func`
     for the same gateway replica at once, unless the lock expires. `func` should not take long,
@@ -833,7 +760,46 @@ async def _run_process_running_gateway_replica_hooks(
         try:
             await hook(replica_model.id, connection)
         except Exception:
-            logger.exception("%s: process running gateway replica hook failed", fmt(replica_model))
+            logger.exception("%s: gateway replica hook failed", fmt(replica_model))
+
+
+@dataclass
+class _GatewayReplicaState:
+    state_summary: Optional[StateSummaryResponse]
+    """`None` for gateways that cannot report it. The config is not synced then."""
+    services: list[ServiceListItem]
+    imports: Optional[list[ImportListItem]]
+    """`None` if the imports are not synced."""
+
+
+async def _get_gateway_replica_state(
+    connection: GatewayConnection, replica_model: GatewayReplicaModel
+) -> Optional[_GatewayReplicaState]:
+    """Returns `None` if the state cannot be fetched."""
+    async with connection.client() as client:
+        try:
+            state_summary = await client.get_state_summary()
+            if state_summary is not None:
+                services = state_summary.services
+            else:
+                services = await client.list_services()
+        except Exception as e:
+            if isinstance(e, HTTPStatusError) and e.response.status_code == 404:
+                logger.warning(
+                    (
+                        "%s: got error 404 when listing services, which indicates a"
+                        " pre-0.21.0 gateway. Skipping state sync until the gateway is updated"
+                    ),
+                    fmt(replica_model),
+                )
+            else:
+                logger.warning("%s: failed to get gateway state: %r", fmt(replica_model), e)
+            return None
+        # Imports are synced only where exports are enabled.
+        imports = None
+        if are_exports_enabled():
+            imports = await _list_imports(client, replica_model)
+    return _GatewayReplicaState(state_summary=state_summary, services=services, imports=imports)
 
 
 async def _list_imports(
@@ -856,62 +822,127 @@ async def _list_imports(
         return None
 
 
-async def _get_expected_imports(
-    session: AsyncSession, gateway_model: GatewayModel, expected_runs: Sequence[RunModel]
-) -> set["_ImportRef"]:
-    """
-    Returns the imports that the replicas of the gateway should have: for each of the runs
-    that can serve its model to importer projects, one per export of the run's project
-    that holds the model and per importer project of that export.
+@dataclass
+class _PerformedStateSync:
+    """A state sync performed on the gateway replica, to be saved to the DB."""
 
-    If a project imports models with the same name from several exports, only the import
-    from the oldest export is returned, since a gateway keeps one import per project and name.
+    initially_registered_services: list[ServiceListItem]
+    run_models_by_id: dict[uuid.UUID, RunModel]
+    job_models_by_id: dict[uuid.UUID, JobModel]
+    result: "_StateSyncResult"
+
+
+async def _sync_gateway_replica_state(
+    connection: GatewayConnection,
+    gateway_model: GatewayModel,
+    replica_model: GatewayReplicaModel,
+    replica_state: _GatewayReplicaState,
+) -> Optional[_PerformedStateSync]:
     """
-    # (project ID, model name) of the services that can serve their models to importer projects
-    served_models: set[tuple[uuid.UUID, str]] = set()
-    for run_model in expected_runs:
-        model = get_service_model(run_model)
-        if model is not None and can_serve_importer_projects(model, gateway_model):
-            served_models.add((run_model.project_id, model.name))
-    if not served_models:
-        return set()
-    exporter_project_alias = aliased(ProjectModel)
-    importer_project_alias = aliased(ProjectModel)
-    res = await session.execute(
-        select(
-            ExportModel.id,
-            ExportModel.project_id,
-            exporter_project_alias.name,
-            ExportedModelModel.name,
-            importer_project_alias.name,
+    Syncs the gateway config, then the services, replicas, and imports.
+    Returns `None` if the services were not synced. Failed registrations of individual services
+    or replicas do not prevent the sync, they are recorded in the result.
+    """
+    state_summary = replica_state.state_summary
+    if state_summary is not None:
+        try:
+            config_submitted = await _sync_gateway_config(
+                connection, gateway_model, replica_model, state_summary.config_hash
+            )
+        except Exception as e:
+            logger.warning("%s: failed to submit gateway config: %r", fmt(replica_model), e)
+            # Do not attempt service registration - we failed to submit the config,
+            # so the gateway may attempt to request certificates from the wrong ACME server
+            return None
+        if config_submitted and state_summary.config_hash is not None:
+            # Do nothing else in this pipeline tick - the gateway app may be temporarily down
+            # if the OTel config has changed.
+            return None
+    run_filters = (RunModel.gateway_id == gateway_model.id, *get_running_service_filters())
+    job_filters = (JobModel.status == JobStatus.RUNNING, JobModel.registered == True)
+    stmt = (
+        select(RunModel)
+        .where(*run_filters)
+        .options(
+            load_only(RunModel.id),
+            joinedload(RunModel.jobs).load_only(JobModel.id, JobModel.instance_id),
+            with_loader_criteria(JobModel, and_(*job_filters)),
         )
-        .join(ExportModel.project.of_type(exporter_project_alias))
-        .join(ExportModel.exported_models)
-        .join(ExportModel.imports)
-        .join(ImportModel.project.of_type(importer_project_alias))
-        .where(
-            ExportModel.project_id.in_({project_id for project_id, _ in served_models}),
-            ExportedModelModel.name.in_({name for _, name in served_models}),
-            importer_project_alias.deleted == False,
-        )
-        .order_by(ExportModel.created_at, ExportModel.id)
     )
-    rows = res.all()
-    # (importer project, model name) -> import
-    imports: dict[tuple[str, str], _ImportRef] = {}
-    for export_id, project_id, exporter_project_name, model_name, importer_project_name in rows:
-        if (project_id, model_name) not in served_models:
-            continue
-        # The gateway keeps project names in lower case.
-        import_ref = _ImportRef(
-            importer_project=importer_project_name.lower(),
-            export_id=export_id,
-            exporter_project=exporter_project_name.lower(),
-            name=model_name,
+    async with get_session_ctx() as session:
+        res = await session.execute(stmt)
+        expected_runs = res.scalars().unique().all()
+        # Fetch SSH connection data once per instance, not once per service replica.
+        # Cloud instances have no remote_connection_info and return no key data.
+        res = await session.execute(
+            select(InstanceModel.id, InstanceModel.remote_connection_info).where(
+                InstanceModel.remote_connection_info.is_not(None),
+                InstanceModel.id.in_(
+                    select(JobModel.instance_id)
+                    .join(RunModel, JobModel.run_id == RunModel.id)
+                    .where(*run_filters, *job_filters)
+                ),
+            )
         )
-        # The rows start with the oldest export, whose import is the one to stay.
-        imports.setdefault((import_ref.importer_project, import_ref.name), import_ref)
-    return set(imports.values())
+        instance_connection_info = res.all()
+        expected_imports: set[_ImportRef] = set()
+        if replica_state.imports is not None:
+            expected_imports = {
+                _get_import_ref(imported_model)
+                for imported_model in await get_gateway_imported_models(session, gateway_model)
+            }
+
+    # Parse keys and compare gateway state without holding a DB connection.
+    instance_proxy_jump_public_keys = {}
+    for instance_id, connection_info in instance_connection_info:
+        rci = validate_json_extra_ignore(RemoteConnectionInfo, get_or_error(connection_info))
+        if rci.ssh_proxy is not None:
+            key = get_or_error(rci.ssh_proxy_keys)[0]
+            public_key = " ".join(key.public.split()[:2])
+            # Existing API requests may provide only the private key.
+            if not public_key:
+                public_key = await run_async(
+                    ssh_utils.get_public_key_from_private_key, get_or_error(key.private)
+                )
+            instance_proxy_jump_public_keys[instance_id] = public_key
+    plan = _plan_state_sync(
+        currently_registered=replica_state.services,
+        expected=expected_runs,
+        instance_proxy_jump_public_keys=instance_proxy_jump_public_keys,
+        currently_registered_imports=replica_state.imports,
+        expected_imports=expected_imports,
+    )
+    async with get_session_ctx() as session:
+        run_models_by_id, job_models_by_id = await _load_runs_and_jobs_for_state_sync(
+            session, plan
+        )
+
+    sync_result = await _perform_state_sync(
+        connection, gateway_model, replica_model, run_models_by_id, job_models_by_id, plan
+    )
+
+    return _PerformedStateSync(
+        initially_registered_services=replica_state.services,
+        run_models_by_id=run_models_by_id,
+        job_models_by_id=job_models_by_id,
+        result=sync_result,
+    )
+
+
+async def _save_state_sync(
+    session: AsyncSession, replica_model: GatewayReplicaModel, state_sync: _PerformedStateSync
+) -> None:
+    reconcile_records_result = await _reconcile_registration_records(
+        session, replica_model, state_sync.initially_registered_services, state_sync.result
+    )
+    await _emit_state_sync_events(
+        session,
+        replica_model,
+        state_sync.run_models_by_id,
+        state_sync.job_models_by_id,
+        state_sync.result,
+        reconcile_records_result,
+    )
 
 
 async def _sync_gateway_config(
@@ -1108,30 +1139,31 @@ async def _perform_state_sync(
     # Imports are registered before the others are unregistered. When the import of a model
     # moves to another export, registering replaces it on the gateway, and unregistering
     # the previous one then changes nothing, so the model stays imported all along.
+    # The same goes for an export that becomes global: its global import is registered
+    # before the imports of its importer projects are unregistered.
     # Failures are only logged: the next sync lists the imports and tries again.
+    # A gateway that is not updated yet responds with 404 to a global import. The imports
+    # of the export's importer projects then stay until the global import is registered.
+    # (export ID, model name) of the global imports that are not registered
+    failed_global_imports: set[tuple[uuid.UUID, str]] = set()
     for import_ref in plan.register_imports:
         logger.debug("%s: registering import %s", fmt(replica_model), import_ref)
         try:
             async with connection.client() as client:
-                await client.register_import(
-                    importer_project=import_ref.importer_project,
-                    export_id=import_ref.export_id,
-                    exporter_project=import_ref.exporter_project,
-                    name=import_ref.name,
-                )
+                await _register_import(client, import_ref)
         except Exception as e:
             logger.warning(
                 "%s: failed to register import %s: %r", fmt(replica_model), import_ref, e
             )
+            if import_ref.importer_project is None:
+                failed_global_imports.add((import_ref.export_id, import_ref.name))
     for import_ref in plan.unregister_imports:
+        if (import_ref.export_id, import_ref.name) in failed_global_imports:
+            continue
         logger.debug("%s: unregistering import %s", fmt(replica_model), import_ref)
         try:
             async with connection.client() as client:
-                await client.unregister_import(
-                    importer_project=import_ref.importer_project,
-                    export_id=import_ref.export_id,
-                    name=import_ref.name,
-                )
+                await _unregister_import(client, import_ref)
         except Exception as e:
             logger.warning(
                 "%s: failed to unregister import %s: %r", fmt(replica_model), import_ref, e
@@ -1627,6 +1659,33 @@ async def _register_replica(
     )
 
 
+async def _register_import(client: GatewayClient, import_ref: "_ImportRef") -> None:
+    if import_ref.importer_project is None:
+        await client.register_global_import(
+            export_id=import_ref.export_id,
+            exporter_project=import_ref.exporter_project,
+            name=import_ref.name,
+        )
+    else:
+        await client.register_import(
+            importer_project=import_ref.importer_project,
+            export_id=import_ref.export_id,
+            exporter_project=import_ref.exporter_project,
+            name=import_ref.name,
+        )
+
+
+async def _unregister_import(client: GatewayClient, import_ref: "_ImportRef") -> None:
+    if import_ref.importer_project is None:
+        await client.unregister_global_import(export_id=import_ref.export_id, name=import_ref.name)
+    else:
+        await client.unregister_import(
+            importer_project=import_ref.importer_project,
+            export_id=import_ref.export_id,
+            name=import_ref.name,
+        )
+
+
 @dataclass(frozen=True)
 class _ServiceRef:
     id: uuid.UUID | None
@@ -1636,11 +1695,24 @@ class _ServiceRef:
 
 @dataclass(frozen=True)
 class _ImportRef:
-    importer_project: str
+    """An import as a gateway replica keeps it, with project names in lower case."""
+
+    importer_project: Optional[str]
+    """`None` for a global import, which every project on the gateway has."""
     export_id: uuid.UUID
     exporter_project: str
     name: str
     """The model's name in the exporter project."""
+
+
+def _get_import_ref(imported_model: GatewayImportedModel) -> _ImportRef:
+    importer_project = imported_model.importer_project_name
+    return _ImportRef(
+        importer_project=importer_project.lower() if importer_project is not None else None,
+        export_id=imported_model.export_id,
+        exporter_project=imported_model.exporter_project_name.lower(),
+        name=imported_model.name,
+    )
 
 
 @dataclass

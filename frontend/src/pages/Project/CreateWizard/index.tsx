@@ -8,7 +8,6 @@ import { WizardProps } from '@cloudscape-design/components';
 import { TilesProps } from '@cloudscape-design/components/tiles';
 
 import {
-    Alert,
     Cards,
     Container,
     FormCards,
@@ -106,7 +105,7 @@ export const CreateProjectWizard: React.FC = () => {
             return [];
         }
 
-        return backendBaseTypesData.map((b: TProjectBackend) => ({
+        return backendBaseTypesData.map((b) => ({
             label: b,
             value: b,
         }));
@@ -117,7 +116,7 @@ export const CreateProjectWizard: React.FC = () => {
             return [];
         }
 
-        return backendTypesData.map((b: TProjectBackend) => ({
+        return backendTypesData.map((b) => ({
             label: b,
             value: b,
         }));
@@ -128,7 +127,7 @@ export const CreateProjectWizard: React.FC = () => {
     const formMethods = useForm<IProjectWizardForm>({
         resolver,
         defaultValues: {
-            project_type: 'own_cloud',
+            project_type: 'gpu_marketplace',
             fleet: {
                 ...fleetFormDefaultValues,
                 enable_default: true,
@@ -256,7 +255,7 @@ export const CreateProjectWizard: React.FC = () => {
         if (backendType === 'gpu_marketplace') {
             setValue(
                 'backends',
-                backendBaseOptions.map((b: { value: string }) => b.value),
+                backendBaseOptions.map((b) => b.value),
             );
         } else {
             trigger(['backends']).catch(console.log);
@@ -369,8 +368,8 @@ export const CreateProjectWizard: React.FC = () => {
                                     <div>
                                         <SpaceBetween direction="vertical" size="s">
                                             <FormField
-                                                label={t('projects.edit.project_type')}
-                                                description={t('projects.edit.project_type_description')}
+                                                label={t('billing.title')}
+                                                description={t('projects.edit.billing_description')}
                                                 errorText={formState.errors.project_type?.message}
                                             >
                                                 <FormTiles
@@ -380,12 +379,6 @@ export const CreateProjectWizard: React.FC = () => {
                                                     onChange={onChangeProjectTypeHandler}
                                                 />
                                             </FormField>
-
-                                            {selectedProjectTypeOption?.billing_notes && (
-                                                <FormField label={t('billing.title')}>
-                                                    <Alert type="success">{selectedProjectTypeOption.billing_notes}</Alert>
-                                                </FormField>
-                                            )}
                                         </SpaceBetween>
                                     </div>
                                 </SpaceBetween>
@@ -429,7 +422,7 @@ export const CreateProjectWizard: React.FC = () => {
                                         loading={isBackendTypesLoading}
                                         items={backendOptions}
                                         cardDefinition={{
-                                            header: (item: { label: string }) => item.label,
+                                            header: (item) => item.label,
                                         }}
                                         cardsPerRow={[{ cards: 1 }, { minWidth: 400, cards: 2 }, { minWidth: 800, cards: 3 }]}
                                     />
@@ -472,7 +465,7 @@ export const CreateProjectWizard: React.FC = () => {
                                             value: formValues['project_name'],
                                         },
                                         {
-                                            label: t('projects.edit.project_type'),
+                                            label: t('billing.title'),
                                             value: selectedProjectTypeOption?.label,
                                         },
                                         {

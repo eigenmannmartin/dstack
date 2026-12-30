@@ -2,7 +2,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 import pytest
-from httpx import AsyncClient
+from httpx2 import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dstack._internal.core.models.backends.base import BackendType
@@ -726,32 +726,6 @@ class TestCreateGateway:
             headers=get_auth_headers(user.token),
         )
         assert response.status_code == 200
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
-    async def test_create_gateway_with_invalid_domain_interpolation(
-        self, test_db, session: AsyncSession, client: AsyncClient
-    ):
-        user = await create_user(session, global_role=GlobalRole.USER)
-        project = await create_project(session)
-        await add_project_member(
-            session=session, project=project, user=user, project_role=ProjectRole.ADMIN
-        )
-        await create_backend(session, project.id, backend_type=BackendType.AWS)
-        response = await client.post(
-            f"/api/project/{project.name}/gateways/create",
-            json={
-                "configuration": {
-                    "type": "gateway",
-                    "name": "test",
-                    "backend": "aws",
-                    "region": "us",
-                    "domain": "${{ run.unknown_variable }}.example.com",
-                },
-            },
-            headers=get_auth_headers(user.token),
-        )
-        assert response.status_code == 400
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)

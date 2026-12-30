@@ -2,12 +2,17 @@ from typing import Optional, TypeVar, Union
 from urllib.parse import quote
 from uuid import UUID
 
-import requests
+import httpx2
 from pydantic import AwareDatetime, Field, ValidationError
 from typing_extensions import TypedDict
 
-from dstack._internal.core.errors import BackendAuthError, ComputeError
+from dstack._internal.core.errors import (
+    BackendAuthError,
+    ComputeError,
+    ComputeResourceNotFoundError,
+)
 from dstack._internal.core.models.common import CoreModel, validate_json_extra_ignore
+from dstack._internal.utils.http import HTTPClient
 
 API_URL = "https://vm.massedcompute.com/api/v1"
 _T = TypeVar("_T", bound=CoreModel)
@@ -23,12 +28,29 @@ class MassedComputeInstance(CoreModel):
     created: Optional[AwareDatetime] = None
 
 
+class MassedComputeSSHKey(CoreModel):
+    id: str
+    name: str
+
+
 class _Instances(CoreModel):
     instances: list[MassedComputeInstance] = Field(alias="runningInstances")
 
 
 class _LaunchResponse(CoreModel):
     response: UUID
+
+
+class _SSHKeys(CoreModel):
+    ssh_keys: list[MassedComputeSSHKey] = Field(alias="sshKeys")
+
+
+class _AddSSHKeyResponse(CoreModel):
+    ssh_key: MassedComputeSSHKey = Field(alias="sshKey")
+
+
+class _Error(CoreModel):
+    message: str
 
 
 class _LaunchRequest(TypedDict, closed=True):
@@ -44,9 +66,18 @@ class _TerminateRequest(TypedDict, closed=True):
     instanceUuids: list[str]
 
 
+class _AddSSHKeyRequest(TypedDict, closed=True):
+    name: str
+    publicKey: str
+
+
 class MassedComputeAPIClient:
     def __init__(self, api_key: str):
         self.api_key = api_key
+        self._client = HTTPClient(follow_redirects=True, timeout=30)
+
+    def close(self) -> None:
+        self._client.close()
 
     def validate_api_key(self) -> bool:
         try:
@@ -55,7 +86,7 @@ class MassedComputeAPIClient:
             return False
         return True
 
-    def launch(self, name: str, product: str, command: str) -> str:
+    def launch(self, name: str, product: str, command: str, ssh_key_name: str) -> str:
         """Launch once using a unique name. If the response is lost, look up that name.
 
         Return the VM ID only when creation is confirmed. If the VM is not yet visible,
@@ -66,7 +97,7 @@ class MassedComputeAPIClient:
             "productName": product,
             "imageId": 84,  # Ubuntu Server 22.04 w/ drivers
             "regionName": "any",
-            "sshKeys": [],
+            "sshKeys": [ssh_key_name],
             "command": command,
         }
         try:
@@ -94,31 +125,55 @@ class MassedComputeAPIClient:
     def terminate(self, instance_id: str) -> None:
         self._request("POST", "/instance/terminate", {"instanceUuids": [instance_id]})
 
+    def add_ssh_key(self, name: str, public_key: str) -> str:
+        """Add an SSH key to the account and return its ID."""
+        response = self._request("POST", "/ssh-keys", {"name": name, "publicKey": public_key})
+        return _parse_response(_AddSSHKeyResponse, response).ssh_key.id
+
+    def list_ssh_keys(self) -> list[MassedComputeSSHKey]:
+        return _parse_response(_SSHKeys, self._request("GET", "/ssh-keys")).ssh_keys
+
+    def delete_ssh_key(self, ssh_key_id: str) -> None:
+        try:
+            self._request("DELETE", "/ssh-keys/" + quote(ssh_key_id, safe=""))
+        except ComputeResourceNotFoundError:
+            pass
+
     def _request(
         self,
         method: str,
         path: str,
-        payload: Optional[Union[_LaunchRequest, _TerminateRequest]] = None,
-    ) -> requests.Response:
+        payload: Optional[Union[_LaunchRequest, _TerminateRequest, _AddSSHKeyRequest]] = None,
+    ) -> httpx2.Response:
         try:
-            response = requests.request(
+            response = self._client.request(
                 method,
                 API_URL + path,
                 json=payload,
-                timeout=30,
-                allow_redirects=False,  # A redirect can replay a launch POST.
+                follow_redirects=False,  # A redirect can replay a launch POST.
                 headers={"Authorization": f"Bearer {self.api_key}"},
             )
-        except requests.RequestException as e:
+        except httpx2.HTTPError as e:
             raise ComputeError(f"MassedCompute {method} {path}: {type(e).__name__}") from None
         if response.status_code == 401:
             raise BackendAuthError("Invalid MassedCompute API key")
-        if not 200 <= response.status_code < 300:
-            raise ComputeError(f"MassedCompute {method} {path}: HTTP {response.status_code}")
-        return response
+        if 200 <= response.status_code < 300:
+            return response
+        message = f"MassedCompute {method} {path}: HTTP {response.status_code}"
+        message += _get_error_message(response)
+        if response.status_code == 404:
+            raise ComputeResourceNotFoundError(message)
+        raise ComputeError(message)
 
 
-def _parse_response(model: type[_T], response: requests.Response) -> _T:
+def _get_error_message(response: httpx2.Response) -> str:
+    try:
+        return ": " + validate_json_extra_ignore(_Error, response.content).message
+    except ValidationError:
+        return ""
+
+
+def _parse_response(model: type[_T], response: httpx2.Response) -> _T:
     try:
         return validate_json_extra_ignore(model, response.content)
     except ValidationError:

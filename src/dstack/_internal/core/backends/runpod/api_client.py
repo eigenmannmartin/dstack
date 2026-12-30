@@ -2,10 +2,11 @@ from collections.abc import Mapping
 from http import HTTPStatus
 from typing import Any, List, Literal, NotRequired, Optional, TypedDict, cast
 
-import requests
+import httpx2
 from gpuhunt.providers.runpod import RunpodProvider
 
 from dstack._internal.core.errors import BackendError, BackendInvalidCredentialsError
+from dstack._internal.utils.http import HTTPClient
 from dstack._internal.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -212,10 +213,24 @@ class RunpodV2ClientError(BackendError):
         return f"{self.__class__.__name__}({self})"
 
 
+def is_container_registry_credentials_in_use_error(error: Exception) -> bool:
+    return (
+        isinstance(error, RunpodV2ClientError)
+        and error.status == HTTPStatus.BAD_REQUEST
+        and "in use by a pod" in error.detail
+    )
+
+
 class RunpodApiClient:
     def __init__(self, api_key: str):
-        self._session = requests.Session()
-        self._session.headers.update({"Authorization": f"Bearer {api_key}"})
+        self._client = HTTPClient(
+            headers={"Authorization": f"Bearer {api_key}"},
+            follow_redirects=True,
+            timeout=REQUEST_TIMEOUT,
+        )
+
+    def close(self) -> None:
+        self._client.close()
 
     def validate_api_key(self) -> bool:
         try:
@@ -341,10 +356,14 @@ class RunpodApiClient:
         response = self._make_v2_request("POST", "registries", json=body)
         return response.json()
 
-    def delete_container_registry_credentials(self, credentials_id: str) -> None:
-        # As of 2026-09-18, v2 API returns 400 with "detail": "Registry auth not found"
-        # instead of 404, hence we don't handle "not found" case
-        self._make_v2_request("DELETE", "registries", credentials_id)
+    def delete_container_registry_credentials(self, credentials_id: str) -> bool:
+        try:
+            self._make_v2_request("DELETE", "registries", credentials_id)
+        except RunpodV2ClientError as e:
+            if e.status == HTTPStatus.BAD_REQUEST and e.detail == "Registry auth not found":
+                return False
+            raise
+        return True
 
     def get_network_volume(self, volume_id: str) -> Optional[V2NetworkVolume]:
         try:
@@ -404,12 +423,11 @@ class RunpodApiClient:
         *path_parts: str,
         json: Optional[Mapping[str, Any]] = None,
         params: Optional[Mapping[str, Any]] = None,
-    ) -> requests.Response:
+    ) -> httpx2.Response:
         url = "/".join((API_V2_URL, *path_parts))
-        response = self._session.request(
+        response = self._client.request(
             method=method,
             url=url,
-            timeout=REQUEST_TIMEOUT,
             json=json,
             params=params,
         )
@@ -428,16 +446,16 @@ class RunpodApiClient:
         return response
 
 
-def _parse_v2_error_response(response: requests.Response) -> V2ErrorResponse:
+def _parse_v2_error_response(response: httpx2.Response) -> V2ErrorResponse:
     try:
         error = response.json()
-    except requests.JSONDecodeError:
+    except ValueError:
         error = None
     if isinstance(error, dict) and "title" in error and "detail" in error:
         return cast(V2ErrorResponse, error)
     # Not a v2 error response, e.g., an HTML page served by a proxy in front of the API
     return {
-        "title": response.reason or "Unknown error",
+        "title": response.reason_phrase or "Unknown error",
         "status": response.status_code,
         "detail": " ".join(response.text.split())[:MAX_ERROR_DETAIL_LEN],
     }

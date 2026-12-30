@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 import time_machine
-from httpx import AsyncClient
+from httpx2 import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -764,7 +764,7 @@ class TestGetFleet:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
     @pytest.mark.parametrize(
-        "by_id", [pytest.param(False, id="by-name"), pytest.param(False, id="by-id")]
+        "by_id", [pytest.param(False, id="by-name"), pytest.param(True, id="by-id")]
     )
     async def test_returns_imported_fleet(
         self, test_db, session: AsyncSession, client: AsyncClient, by_id: bool
@@ -817,7 +817,7 @@ class TestGetFleet:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("test_db", ["sqlite", "postgres"], indirect=True)
     @pytest.mark.parametrize(
-        "by_id", [pytest.param(False, id="by-name"), pytest.param(False, id="by-id")]
+        "by_id", [pytest.param(False, id="by-name"), pytest.param(True, id="by-id")]
     )
     async def test_returns_403_on_foreign_fleet_if_not_imported(
         self, test_db, session: AsyncSession, client: AsyncClient, by_id: bool
@@ -989,6 +989,7 @@ class TestApplyFleetPlan:
                     "retry": None,
                     "max_duration": None,
                     "stop_duration": None,
+                    "volume_detach_duration": None,
                     "max_price": None,
                     "creation_policy": None,
                     "idle_duration": None,
@@ -1111,6 +1112,7 @@ class TestApplyFleetPlan:
                     "retry": None,
                     "max_duration": None,
                     "stop_duration": None,
+                    "volume_detach_duration": None,
                     "max_price": None,
                     "creation_policy": None,
                     "idle_duration": None,
@@ -1270,6 +1272,9 @@ class TestApplyFleetPlan:
                 price=0.0,
             ),
             job_provisioning_data=get_job_provisioning_data(
+                backend=BackendType.REMOTE,
+                region="remote",
+                price=0.0,
                 instance_type=instance_type,
                 hostname="10.0.0.100",
             ),
@@ -1333,6 +1338,7 @@ class TestApplyFleetPlan:
                     "retry": None,
                     "max_duration": None,
                     "stop_duration": None,
+                    "volume_detach_duration": None,
                     "max_price": None,
                     "creation_policy": None,
                     "idle_duration": None,

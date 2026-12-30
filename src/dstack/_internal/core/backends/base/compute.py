@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Callable, ClassVar, Dict, List, Optional, Union
 
 import git
-import requests
 import yaml
 from cachetools import Cache, TTLCache, cachedmethod
 from gpuhunt import CPUArchitecture
@@ -32,6 +31,7 @@ from dstack._internal.core.consts import (
     DSTACK_SHIM_HTTP_PORT,
 )
 from dstack._internal.core.models.backends.orphans import ListedResourceGroup, ResourceListing
+from dstack._internal.core.models.backends.spot_prices import SpotInstancePeriod, SpotPriceHistory
 from dstack._internal.core.models.compute_groups import ComputeGroup, ComputeGroupProvisioningData
 from dstack._internal.core.models.gateways import (
     GatewayLoadBalancerConfiguration,
@@ -54,6 +54,7 @@ from dstack._internal.core.models.volumes import (
     VolumeProvisioningData,
 )
 from dstack._internal.core.services import is_valid_dstack_resource_name
+from dstack._internal.utils.http import HTTPClient
 from dstack._internal.utils.logging import get_logger
 from dstack._internal.utils.path import PathLike
 
@@ -205,8 +206,9 @@ class Compute(ABC):
         is not complete, e.g. missing `hostname` or `ssh_port`.
         It can be used if getting complete provisioning data takes a long of time.
         It should not wait but return immediately.
-        If it raises `ProvisioningError`, there will be no further attempts to update the provisioning data,
-        and the run will be terminated.
+        Raise `NoCapacityError` for a confirmed capacity failure or `InstancePreemptedError`
+        for a confirmed preemption so the server can apply the job's retry policy.
+        Other terminal provisioning failures should raise `ProvisioningError`.
         """
         pass
 
@@ -467,6 +469,7 @@ class ComputeWithCreateInstanceSupport(ABC):
             ssh_keys=[SSHKey(public=project_ssh_public_key.strip())],
             volumes=volumes,
             reservation=requirements.reservation,
+            max_price=requirements.max_price,
             tags=run.run_spec.merged_profile.tags,
             provider_ref=get_job_provider_ref(job),
         )
@@ -605,6 +608,22 @@ class ComputeWithReservationSupport:
     """
 
     pass
+
+
+class ComputeWithSpotPriceHistorySupport(ABC):
+    """
+    Must be subclassed and implemented to get the prices the provider charged spot instances.
+    """
+
+    @abstractmethod
+    def get_spot_price_history(self, periods: list[SpotInstancePeriod]) -> list[SpotPriceHistory]:
+        """
+        Returns the prices the provider charged each instance in its period.
+
+        If the prices of an instance could not be read, e.g. the provider has not reported
+        them yet, log the reason and leave the instance out.
+        """
+        pass
 
 
 class ComputeWithPlacementGroupSupport(ABC):
@@ -1381,17 +1400,17 @@ def get_latest_runner_build() -> Optional[str]:
     else:
         return None
 
-    resp = requests.get(
-        f"https://api.github.com/repos/{owner_repo}/actions/workflows/{workflow_id}/runs",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        params={
-            "status": "success",
-        },
-        timeout=10,
-    )
+    with HTTPClient(timeout=10, follow_redirects=True) as client:
+        resp = client.get(
+            f"https://api.github.com/repos/{owner_repo}/actions/workflows/{workflow_id}/runs",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            params={
+                "status": "success",
+            },
+        )
     resp.raise_for_status()
 
     head = repo.head.commit
@@ -1469,7 +1488,8 @@ def requires_nvidia_proprietary_kernel_modules(gpu_name: str) -> bool:
 
 
 def _fetch_version(url: str) -> Optional[str]:
-    r = requests.get(url, timeout=5)
+    with HTTPClient(timeout=5, follow_redirects=True) as client:
+        r = client.get(url)
     r.raise_for_status()
     version = r.text.strip()
     if not version:

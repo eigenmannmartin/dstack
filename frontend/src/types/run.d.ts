@@ -93,6 +93,7 @@ declare type TBaseConfiguration = {
     retry?: ProfileRetryRequest | string;
     max_duration?: number | string | boolean;
     stop_duration?: number | string | boolean;
+    volume_detach_duration?: number | string | boolean;
     max_price?: number;
     creation_policy?: 'reuse' | 'reuse-or-create';
     idle_duration?: number | string;
@@ -197,6 +198,7 @@ declare type TJobMetricsRequestParams = {
     run_id: string;
     replica_num?: number;
     job_num: number;
+    job_submission_id?: string;
     limit?: number;
     after?: string;
     before?: string;
@@ -297,6 +299,15 @@ declare interface IJobRuntimeData {
     username?: string | null;
 }
 
+declare interface IImagePullProgress {
+    downloaded_bytes: number;
+    extracted_bytes: number;
+    // Excludes layers that were cached on the instance before the pull
+    total_bytes: number;
+    // If false, total_bytes is a lower estimate
+    is_total_bytes_final: boolean;
+}
+
 declare interface IJobSubmission {
     id: string;
     job_provisioning_data?: IJobProvisioningData | null;
@@ -312,6 +323,7 @@ declare interface IJobSubmission {
     status_message?: string | null;
     error?: string | null;
     probes?: Array<{ success_streak: number }>;
+    image_pull_progress?: IImagePullProgress | null;
 }
 
 declare interface IJobConnectionInfo {
@@ -329,6 +341,17 @@ declare interface IJob {
     job_spec: IJobSpec;
     job_submissions: IJobSubmission[];
     job_connection_info?: IJobConnectionInfo | null;
+}
+
+declare type TGetJobRequestParams = {
+    project_name: IProject['project_name'];
+    id: IJobSubmission['id'];
+};
+
+declare interface IGetJobResponse {
+    run_id: IRun['id'];
+    run_name: string;
+    job: IJob;
 }
 
 declare interface ISchedule {
@@ -376,6 +399,7 @@ declare interface IRun {
     submitted_at: string;
     status: TJobStatus;
     error?: string | null;
+    termination_reason_message?: string | null;
     jobs: IJob[];
     run_spec: IRunSpec;
     latest_job_submission?: IJobSubmission;

@@ -1,11 +1,8 @@
 import uuid
 from typing import Optional
-from unittest.mock import AsyncMock
 
-import httpx2 as httpx
+import httpx2
 import pytest
-import pytest_asyncio
-from aiocache.base import BaseCache
 
 from dstack._internal.core.models.projects import Member, MemberPermissions, Project
 from dstack._internal.core.models.users import GlobalRole, ProjectRole, User, UserPermissions
@@ -15,18 +12,12 @@ from dstack._internal.proxy.lib.auth import ProxyCaller
 from dstack._internal.proxy.lib.errors import ProxyError, UnexpectedProxyError
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def clear_auth_cache():
-    caches = [
-        _get_auth_cache(),
-        _get_cache(GatewayProxyAuthProvider._get_user_id),
-        _get_cache(GatewayProxyAuthProvider._is_global_admin),
-    ]
-    for cache in caches:
-        await cache.clear()
-    yield
-    for cache in caches:
-        await cache.clear()
+class FakeTimer:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 def make_user(global_role: GlobalRole = GlobalRole.USER) -> User:
@@ -60,34 +51,38 @@ def make_project(members: Optional[list[User]] = None) -> Project:
 @pytest.mark.asyncio
 class TestGatewayProxyAuthProvider:
     @pytest.mark.parametrize("status", [200, 403, 404])
-    async def test_caches_project_token_decision_for_sixty_seconds(self, monkeypatch, status):
+    async def test_caches_project_token_decision_for_sixty_seconds(self, status):
         requests = []
 
         def handle(request):
             requests.append(request)
-            return httpx.Response(status, content=make_project().model_dump_json())
+            return httpx2.Response(status, content=make_project().model_dump_json())
 
-        cache = _get_auth_cache()
-        set_value = AsyncMock(wraps=cache.set)
-        monkeypatch.setattr(cache, "set", set_value)
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        timer = FakeTimer()
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
-            provider = GatewayProxyAuthProvider(client)
+            provider = GatewayProxyAuthProvider(client, timer=timer)
             for _ in range(2):
                 assert await provider.is_project_member("first", "token") is (status == 200)
             assert len(requests) == 1
             assert requests[0].method == "POST"
             assert requests[0].url.path == "/api/projects/first/get"
             assert requests[0].headers["Authorization"] == "Bearer token"
-            assert set_value.call_args.kwargs["ttl"] == 60
+
+            timer.now = 59
+            await provider.is_project_member("first", "token")
+            assert len(requests) == 1
+            timer.now = 60
+            await provider.is_project_member("first", "token")
+            assert len(requests) == 2
 
             # Different tokens and projects must not inherit another cached decision.
             await provider.is_project_member("first", "other-token")
             await provider.is_project_member("second", "token")
-            assert len(requests) == 3
+            assert len(requests) == 4
 
-    @pytest.mark.parametrize("failure", [500, httpx.ReadTimeout])
+    @pytest.mark.parametrize("failure", [500, httpx2.ReadTimeout])
     async def test_httpx2_failures_are_wrapped_and_not_cached(self, failure):
         requests = 0
 
@@ -95,18 +90,18 @@ class TestGatewayProxyAuthProvider:
             nonlocal requests
             requests += 1
             if requests > 1:
-                return httpx.Response(200, content=make_project().model_dump_json())
+                return httpx2.Response(200, content=make_project().model_dump_json())
             if isinstance(failure, int):
-                return httpx.Response(failure)
+                return httpx2.Response(failure)
             raise failure("temporary failure", request=request)
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
             provider = GatewayProxyAuthProvider(client)
             with pytest.raises(UnexpectedProxyError) as exc:
                 await provider.is_project_member("test", "token")
-            assert isinstance(exc.value.__cause__, httpx.HTTPError)
+            assert isinstance(exc.value.__cause__, httpx2.HTTPError)
             assert await provider.is_project_member("test", "token")
             assert requests == 2
 
@@ -115,7 +110,7 @@ class TestGatewayProxyAuthProvider:
             provider = GatewayProxyAuthProvider(client)
             with pytest.raises(UnexpectedProxyError) as exc:
                 await provider.is_project_member("test", "token")
-            assert isinstance(exc.value.__cause__, httpx.RequestError)
+            assert isinstance(exc.value.__cause__, httpx2.RequestError)
             assert exc.value.__cause__.request.url.path == "/api/projects/test/get"
 
     @pytest.mark.parametrize(
@@ -135,16 +130,18 @@ class TestGatewayProxyAuthProvider:
 
         def handle(request):
             if request.url.path == "/api/projects/test/get":
-                return httpx.Response(200, content=project.model_dump_json())
+                return httpx2.Response(200, content=project.model_dump_json())
             assert request.url.path == "/api/users/get_my_user"
             assert request.headers["Authorization"] == "Bearer token"
-            return httpx.Response(200, content=user.model_dump_json())
+            return httpx2.Response(200, content=user.model_dump_json())
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
             caller = await GatewayProxyAuthProvider(client).get_caller("test", "token")
-        expected = ProxyCaller(project_id=project.project_id, user_id=user.id)
+        expected = ProxyCaller(
+            project_id=project.project_id, user_id=user.id, owner_id=project.owner.id
+        )
         assert caller == (expected if is_allowed else None)
 
     async def test_get_caller_rechecks_global_admin_role(self):
@@ -153,17 +150,20 @@ class TestGatewayProxyAuthProvider:
 
         def handle(request):
             if request.url.path == "/api/users/get_my_user":
-                return httpx.Response(200, content=user.model_dump_json())
-            return httpx.Response(200, content=project.model_dump_json())
+                return httpx2.Response(200, content=user.model_dump_json())
+            return httpx2.Response(200, content=project.model_dump_json())
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        timer = FakeTimer()
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
-            provider = GatewayProxyAuthProvider(client)
+            provider = GatewayProxyAuthProvider(client, timer=timer)
             assert await provider.get_caller("test", "token") is not None
             user.global_role = GlobalRole.USER
+            timer.now = 59
+            assert await provider.get_caller("test", "token") is not None
             # The role is cached like access, not for as long as the user ID.
-            await _get_cache(GatewayProxyAuthProvider._is_global_admin).clear()
+            timer.now = 60
             assert await provider.get_caller("test", "token") is None
 
     async def test_parses_only_fields_needed_for_access_checks(self):
@@ -171,15 +171,15 @@ class TestGatewayProxyAuthProvider:
         project = make_project().model_dump(mode="json")
         project["members"][0]["project_role"] = "new-role"
         project["new_field"] = "new-value"
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=project)),
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(200, json=project)),
             base_url="http://dstack/",
         ) as client:
             assert await GatewayProxyAuthProvider(client).is_project_member("test", "token")
 
     async def test_get_caller_denies_if_server_denies(self):
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(403)),
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(403)),
             base_url="http://dstack/",
         ) as client:
             assert await GatewayProxyAuthProvider(client).get_caller("test", "token") is None
@@ -190,10 +190,10 @@ class TestGatewayProxyAuthProvider:
         def handle(request):
             nonlocal requests
             requests += 1
-            return httpx.Response(404)
+            return httpx2.Response(404)
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
             provider = GatewayProxyAuthProvider(client)
             for _ in range(2):
@@ -207,10 +207,10 @@ class TestGatewayProxyAuthProvider:
 
         def handle(request):
             paths.append(request.url.raw_path)
-            return httpx.Response(404)
+            return httpx2.Response(404)
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
             with pytest.raises(ProxyError):
                 await GatewayProxyAuthProvider(client).get_caller("list?", "token")
@@ -224,11 +224,11 @@ class TestGatewayProxyAuthProvider:
         def handle(request):
             paths.append(request.url.path)
             if request.url.path == "/api/users/get_my_user":
-                return httpx.Response(200, content=user.model_dump_json())
-            return httpx.Response(200, content=project.model_dump_json())
+                return httpx2.Response(200, content=user.model_dump_json())
+            return httpx2.Response(200, content=project.model_dump_json())
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://dstack/"
+        async with httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handle), base_url="http://dstack/"
         ) as client:
             provider = GatewayProxyAuthProvider(client)
             for project_name in ("first", "second", "first"):
@@ -238,12 +238,3 @@ class TestGatewayProxyAuthProvider:
             "/api/projects/second/get",
             "/api/users/get_my_user",
         ]
-
-
-def _get_auth_cache() -> BaseCache:
-    return _get_cache(GatewayProxyAuthProvider._get_project_access)
-
-
-def _get_cache(cached_method) -> BaseCache:
-    # `aiocache.cached` sets `cache` on the wrapper at runtime, but its type doesn't declare it
-    return cached_method.cache

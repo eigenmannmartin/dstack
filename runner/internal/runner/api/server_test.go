@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,9 @@ type fakeExecutor struct {
 	mu              sync.RWMutex
 	state           string
 	jobSubmissionId string
+	lastUpdated     int64
+	wsLogs          []schemas.LogEvent
+	stopDuration    time.Duration
 }
 
 func (e *fakeExecutor) SetJob(schemas.SubmitBody)                {}
@@ -33,12 +37,16 @@ func (e *fakeExecutor) JobInfo() (string, string)                { return "", ""
 func (e *fakeExecutor) Run(context.Context) error                { return nil }
 func (e *fakeExecutor) Finalize(context.Context)                 {}
 
-func (e *fakeExecutor) GetHistory(int64) *schemas.PullResponse  { return &schemas.PullResponse{} }
-func (e *fakeExecutor) GetJobWsLogsHistory() []schemas.LogEvent { return nil }
+func (e *fakeExecutor) GetHistory(int64) *schemas.PullResponse {
+	return &schemas.PullResponse{LastUpdated: e.lastUpdated}
+}
+func (e *fakeExecutor) GetJobWsLogsHistory() []schemas.LogEvent { return e.wsLogs }
 
 func (e *fakeExecutor) GetRunnerState() string      { return e.state }
 func (e *fakeExecutor) SetRunnerState(state string) { e.state = state }
 func (e *fakeExecutor) GetJobSubmissionId() string  { return e.jobSubmissionId }
+
+func (e *fakeExecutor) SetStopDuration(d time.Duration) { e.stopDuration = d }
 
 func (e *fakeExecutor) SetJobState(context.Context, schemas.JobState) {}
 func (e *fakeExecutor) SetJobStateWithTerminationReason(
@@ -60,9 +68,14 @@ func newTestServer(t *testing.T, state string) *Server {
 
 func pull(t *testing.T, s *Server) {
 	t.Helper()
+	pullAfter(t, s, 0)
+}
+
+func pullAfter(t *testing.T, s *Server, timestamp int64) {
+	t.Helper()
 	_, err := s.pullGetHandler(
 		httptest.NewRecorder(),
-		httptest.NewRequest(http.MethodGet, "/api/pull", nil),
+		httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/pull?timestamp=%d", timestamp), nil),
 	)
 	require.NoError(t, err)
 }
@@ -80,7 +93,7 @@ func TestPullGetHandler_RepeatedFinalPulls(t *testing.T) {
 	select {
 	case <-s.pullDoneCh:
 	default:
-		t.Fatal("pullDoneCh must be closed after a pull in the WaitLogsFinished state")
+		t.Fatal("pullDoneCh must be closed after a pull for what comes after the final state")
 	}
 }
 
@@ -101,7 +114,31 @@ func TestPullGetHandler_ConcurrentFinalPulls(t *testing.T) {
 	select {
 	case <-s.pullDoneCh:
 	default:
-		t.Fatal("pullDoneCh must be closed after a pull in the WaitLogsFinished state")
+		t.Fatal("pullDoneCh must be closed after a pull for what comes after the final state")
+	}
+}
+
+// The answer with the final state may get lost on its way to the dstack server, which then
+// repeats the pull. Exiting right after that answer would leave no one to repeat the pull to,
+// and the job would end as unreachable.
+func TestPullGetHandler_LostFinalAnswerKeepsPullDoneOpen(t *testing.T) {
+	s := newTestServer(t, executor.WaitLogsFinished)
+	s.executor.(*fakeExecutor).lastUpdated = 2
+
+	for range 2 { // the first answer is lost, the dstack server asks for the same again
+		pullAfter(t, s, 1)
+		select {
+		case <-s.pullDoneCh:
+			t.Fatal("pullDoneCh must stay open until a pull asks for what comes after the final state")
+		default:
+		}
+	}
+
+	pullAfter(t, s, 2)
+	select {
+	case <-s.pullDoneCh:
+	default:
+		t.Fatal("pullDoneCh must be closed after a pull for what comes after the final state")
 	}
 }
 
@@ -117,33 +154,34 @@ func TestPullGetHandler_NotFinishedKeepsPullDoneOpen(t *testing.T) {
 	}
 }
 
-// Nothing limits the number of concurrent /logs_ws connections, and each is drained by its
-// own goroutine.
-func TestCloseWsDone_Idempotent(t *testing.T) {
+// Most jobs finish with no client attached. The shutdown must not then sit out the whole
+// logsWaitDuration waiting for a stream that does not exist.
+func TestWsStreamsDone_NoStreams(t *testing.T) {
 	s := newTestServer(t, executor.WaitLogsFinished)
 
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.closeWsDone()
-		}()
-	}
-	wg.Wait()
+	requireWsStreamsDone(t, s.wsStreamsDone())
+}
 
-	select {
-	case <-s.wsDoneCh:
-	default:
-		t.Fatal("wsDoneCh must be closed")
-	}
+// The first stream to end must not release the wait while another client is still being sent
+// the final logs.
+func TestWsStreamsDone_WaitsForEveryStream(t *testing.T) {
+	s := newTestServer(t, executor.WaitLogsFinished)
+	releaseFirst := s.trackWsStream()
+	releaseSecond := s.trackWsStream()
+	done := s.wsStreamsDone()
+
+	releaseFirst()
+	requireWsStreamsWaiting(t, done)
+
+	releaseSecond()
+	requireWsStreamsDone(t, done)
 }
 
 // Two attached clients -- `dstack apply` in one terminal and `dstack attach` in another --
-// each open their own /logs_ws stream. Both drain, both see shutdownCh, and both reach the
-// close. Unlike the /api/pull handler, streamJobLogs runs in a bare goroutine, so an
-// unrecovered panic there takes down the whole runner.
-func TestLogsWs_TwoClientsBothDrain(t *testing.T) {
+// each open their own /logs_ws stream. Both are counted, and both are counted out once they
+// have drained after shutdown. streamJobLogs runs in a bare goroutine, so a panic in it, such
+// as counting a stream out twice, would take down the whole runner.
+func TestLogsWs_ShutdownWaitsForAttachedClients(t *testing.T) {
 	s := newTestServer(t, executor.ServeLogs)
 	httpSrv := httptest.NewServer(s.srv.Handler)
 	defer httpSrv.Close()
@@ -154,27 +192,68 @@ func TestLogsWs_TwoClientsBothDrain(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = conn.Close() }()
 	}
+	done := s.wsStreamsDone()
 
-	// Let both streams reach the drained-and-sleeping branch of their loop.
-	time.Sleep(300 * time.Millisecond)
+	// A stream whose client stays connected does not end before the shutdown.
+	requireWsStreamsWaiting(t, done)
+
 	close(s.shutdownCh)
+	requireWsStreamsDone(t, done)
+}
 
-	select {
-	case <-s.wsDoneCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("wsDoneCh must be closed once a stream has drained after shutdown")
+// A client that has stopped reading -- its network went away without the connection being
+// closed -- must be dropped rather than block its stream, and with it the executor lock and the
+// shutdown, until sshd gives up on the session. The deadline is on the socket, so only a real
+// connection whose buffers have filled up exercises it, at the cost of the deadline itself.
+func TestLogsWs_DropsClientThatStopsReading(t *testing.T) {
+	s := newTestServer(t, executor.ServeLogs)
+	s.wsWriteTimeout = 50 * time.Millisecond
+	// Far more than the loopback socket buffers take in. The events share one message, so the
+	// test only allocates that much.
+	message := make([]byte, 1<<20)
+	ex := s.executor.(*fakeExecutor)
+	for range 64 {
+		ex.wsLogs = append(ex.wsLogs, schemas.LogEvent{Message: message})
 	}
-	// Give the second stream time to reach its own close.
-	time.Sleep(500 * time.Millisecond)
+	httpSrv := httptest.NewServer(s.srv.Handler)
+	defer httpSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/logs_ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	// The client never reads.
+
+	requireWsStreamsDone(t, s.wsStreamsDone())
+}
+
+func requireWsStreamsWaiting(t *testing.T, done <-chan interface{}) {
+	t.Helper()
+	select {
+	case <-done:
+		t.Fatal("the wait for /logs_ws streams must last while a counted stream is open")
+	default:
+	}
+}
+
+func requireWsStreamsDone(t *testing.T, done <-chan interface{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait for /logs_ws streams must end once every counted stream has ended")
+	}
 }
 
 // /api/stop must not turn the next pull into the final one. The job is still stopping -- the
-// runner has up to killDelay before the command is killed -- and the state it will report does
-// not exist yet. Treating that pull as final lets the runner exit before handing the state
+// runner gives it the stop duration before the command is killed -- and the state it will
+// report does not exist yet. Treating that pull as final lets the runner exit before handing the state
 // over, and the server ends the job as unreachable instead.
 func TestStop_DoesNotMarkLogsFinished(t *testing.T) {
 	s := newTestServer(t, executor.ServeLogs)
 	s.cancelRun = func() {} // set by runPostHandler in production
+	// The final state has not been pulled yet, and after /api/stop no pull asks beyond it
+	s.executor.(*fakeExecutor).lastUpdated = 1
 
 	_, err := s.stopPostHandler(
 		httptest.NewRecorder(),
@@ -228,6 +307,38 @@ func TestStop_JobSubmissionScoped(t *testing.T) {
 
 			require.Equal(t, tc.status, rec.Code)
 			require.Equal(t, tc.stopped, stopped)
+		})
+	}
+}
+
+// The server says how long the job has to exit. Servers that predate `stop_duration` don't, and
+// their jobs keep the default.
+func TestStop_StopDuration(t *testing.T) {
+	cases := []struct {
+		name         string
+		query        string
+		status       int
+		stopDuration time.Duration
+	}{
+		{"seconds", "?stop_duration=60", http.StatusOK, time.Minute},
+		{"zero", "?stop_duration=0", http.StatusOK, 0},
+		{"off", "?stop_duration=off", http.StatusOK, executor.UnlimitedStopDuration},
+		{"not sent", "", http.StatusOK, executor.DefaultStopDuration},
+		{"negative", "?stop_duration=-1", http.StatusBadRequest, 0},
+		{"not a number", "?stop_duration=1m", http.StatusBadRequest, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t, executor.ServeLogs)
+			stopped := false
+			s.cancelRun = func() { stopped = true }
+
+			rec := httptest.NewRecorder()
+			s.srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/stop"+tc.query, nil))
+
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.status == http.StatusOK, stopped)
+			require.Equal(t, tc.stopDuration, s.executor.(*fakeExecutor).stopDuration)
 		})
 	}
 }
