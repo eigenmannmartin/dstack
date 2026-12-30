@@ -20,11 +20,17 @@ has. The hub sends it back with every request for that job.
 
 ## Security
 
-No port is opened. The hub gets one WebSocket path on the port of its API; the site only connects
-out. Users talk to the hub only: they cannot connect to the site, nor to the jobs there.
+The site only connects out. The hub gets one WebSocket path, on the port of its API or, if set, on a
+port of its own, which is then all that the site has to reach. Users talk to the hub only: they
+cannot connect to the site, nor to the jobs there.
 
 - **Token.** The site connects with a random token, of which the hub only has the SHA-256. Without a
-  valid one, the answer is that of a path that does not exist (HTTP 403, no body).
+  valid one, it looks as if nothing was there: on the port of the API, the answer is that of a path
+  that does not exist (HTTP 403, no body), and a port of its own answers nothing at all. Silence on
+  the port of the API would stand out, and nginx can take it for a failure of the whole hub.
+- **What still shows.** A port scan finds the port, as the token comes after connecting, and what
+  adds TLS to it shows its certificate. Use e.g. nginx `stream` for a port of its own: an HTTP proxy
+  answers requests by itself.
 - **Revocation.** The hub checks the token every minute, and disconnects the site once the token is
   changed, or the backend or the project is deleted.
 - **Transport.** The site connects over TLS only, unless the hub is on the same host (for tests).
@@ -50,7 +56,8 @@ python3 -c 'import hashlib, secrets; t = secrets.token_urlsafe(32); print(t, has
 
 On the hub, add the backend to a project, and create a fleet with `backends: [federated]` and
 `nodes: 0..N`. Use a data folder of its own (`DSTACK_SERVER_DIR`): a server without this backend
-type does not start on a database that has it.
+type does not start on a database that has it. To have the site connect on a port of its own, start
+the hub with `DSTACK_SERVER_FEDERATION_PORT=<port>`. It opens on the address of the API (`--host`).
 
 ```yaml
 backends:
@@ -61,12 +68,12 @@ backends:
 On the site, configure a `slurm` backend in the project `main`, and start the server with
 
 ```shell
-DSTACK_SERVER_FEDERATION_HUB_URL=wss://<hub>/api/federation/projects/<project ID>/connect
+DSTACK_SERVER_FEDERATION_HUB_URL=wss://<hub>:<port>/api/federation/projects/<project ID>/connect
 DSTACK_SERVER_FEDERATION_SITE_TOKEN=<the token>
 ```
 
-The hub returns the project ID as `project_id` from `/api/projects/<name>/get`. A proxy in front of
-it has to pass WebSockets.
+The hub returns the project ID as `project_id` from `/api/projects/<name>/get`. It has no TLS of its
+own, so `<hub>:<port>` is that of a proxy in front of it, which has to pass WebSockets.
 
 ## Limitations
 

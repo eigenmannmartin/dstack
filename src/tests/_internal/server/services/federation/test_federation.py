@@ -3,7 +3,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import AsyncMock, Mock, patch
@@ -13,9 +13,12 @@ import httpx2
 import pytest
 import pytest_asyncio
 import uvicorn
+from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession
 from websockets.asyncio.client import connect
+from websockets.client import ClientProtocol
 from websockets.exceptions import InvalidStatus
+from websockets.uri import parse_uri
 
 from dstack._internal.core.backends.federated import compute as federated_compute
 from dstack._internal.core.backends.federated import link
@@ -41,7 +44,9 @@ from dstack._internal.core.models.runs import (
     RunStatus,
 )
 from dstack._internal.server import settings
+from dstack._internal.server.app import register_routes
 from dstack._internal.server.main import app
+from dstack._internal.server.routers import federation
 from dstack._internal.server.services.federation import hub, site
 from dstack._internal.server.services.runner import ssh as runner_ssh
 from dstack._internal.server.services.runner.client import LocalAddress, RunnerClient
@@ -61,12 +66,17 @@ REQUIREMENTS = Requirements(resources=ResourcesSpec())
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("test_db")]
 
 
-@pytest_asyncio.fixture(scope="module", loop_scope="session")
-async def port() -> AsyncIterator[int]:
+@pytest_asyncio.fixture(scope="module", loop_scope="session", params=["shared", "own"])
+async def port(request: pytest.FixtureRequest) -> AsyncIterator[int]:
     """
-    The port of a real server, which is both the hub and the site. What a client gets to see of a
-    rejected connection is up to that server. Started once, since it takes a while.
+    The port of a real hub: that of the API, or one for sites only. What a client gets to see of a
+    rejected connection is up to the server library. Started once, since it takes a while.
     """
+    if request.param == "own":
+        with patch.multiple(settings, SERVER_HOST="127.0.0.1", FEDERATION_PORT=0):
+            async with federation.listen() as own_server:
+                yield own_server.sockets[0].getsockname()[1]
+        return
     config = uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", log_config=None)
     server = uvicorn.Server(config)
     with patch.object(server, "capture_signals", nullcontext):
@@ -158,6 +168,7 @@ def pool() -> Iterator[Mock]:
 
 
 class TestConnectSite:
+    @pytest.mark.parametrize("port", ["shared"], indirect=True)
     @pytest.mark.parametrize("token", [None, "wrong"])
     async def test_answers_like_an_unknown_path_without_valid_token(
         self, project_id: UUID, port: int, token: Optional[str]
@@ -166,6 +177,24 @@ class TestConnectSite:
         assert answer.startswith(b"HTTP/1.1 403 ")
         assert await _get_rejection(port, _get_path(project_id), token) == answer
         assert await _get_rejection(port, _get_path(uuid4()), TOKEN) == answer
+
+    @pytest.mark.parametrize("port", ["own"], indirect=True)
+    async def test_own_port_answers_nothing_without_valid_token(self, project_id: UUID, port: int):
+        path, headers = _get_path(project_id), {"Authorization": f"Bearer {TOKEN}"}
+        assert (await _get_answer(port, path, headers)).startswith(b"HTTP/1.1 101 ")
+        assert await _get_answer(port, path, {"Authorization": "Bearer wrong"}) == b""
+        assert await _get_answer(port, path, {}) == b""
+        assert await _get_answer(port, _get_path(uuid4()), headers) == b""
+        assert await _get_answer(port, "/", headers) == b""
+        assert await _send(port, b"GET / HTTP/1.1\r\n\r\n") == b""
+        assert await _send(port, b"GET /" + b"a" * 10_000) == b""
+
+    async def test_not_on_port_of_api_if_there_is_an_own_one(self):
+        api = FastAPI()
+        with patch.object(settings, "FEDERATION_PORT", 1234):
+            register_routes(api)
+        assert federation.route in app.router.routes
+        assert federation.route not in api.router.routes
 
     async def test_disconnects_site_once_its_token_is_not_valid(self, project_id: UUID, port: int):
         with (
@@ -262,11 +291,11 @@ class TestErrors:
     async def test_too_large_message_does_not_break_the_link(
         self, compute: FederatedCompute, slurm: Mock, size: int
     ):
-        slurm.get_offers.return_value *= 10
+        slurm.get_offers.return_value *= 3000  # More than 1 MiB, the default of `websockets`
         with patch.object(link, "MAX_MESSAGE_SIZE", size):
             with pytest.raises(ComputeError, match="Too much data"):
                 await _get_offers(compute)
-        assert len(await _get_offers(compute)) == 10
+        assert len(await _get_offers(compute)) == 3000
 
     async def test_late_answer_does_not_break_the_link(
         self, compute: FederatedCompute, slurm: Mock
@@ -277,7 +306,9 @@ class TestErrors:
         assert len(await _get_offers(compute)) == 1
         assert slurm.get_offers.call_count == 2
 
-    async def test_calls_do_not_wait_for_a_site_that_is_gone(self, project_id: UUID, port: int):
+    async def test_calls_do_not_wait_for_a_site_that_is_gone(
+        self, project_id: UUID, port: int, caplog: pytest.LogCaptureFixture
+    ):
         compute = FederatedCompute(project_id)
         async with _connect(port, _get_path(project_id), TOKEN) as connection:
             await _until(lambda: project_id in site_links)
@@ -287,6 +318,7 @@ class TestErrors:
             await asyncio.wait_for(call, timeout=5)
         with pytest.raises(ComputeError, match="not connected"):
             await _get_offers(compute)
+        assert "Traceback" not in caplog.text
 
 
 class TestRunSite:
@@ -370,6 +402,23 @@ async def _get_rejection(port: int, path: str, token: Optional[str]) -> bytes:
             pass
     del e.value.response.headers["Date"]
     return e.value.response.serialize()
+
+
+async def _get_answer(port: int, path: str, headers: Mapping[str, str]) -> bytes:
+    request = ClientProtocol(parse_uri(f"ws://hub{path}")).connect()
+    request.headers.update(headers)
+    return await _send(port, request.serialize())
+
+
+async def _send(port: int, data: bytes) -> bytes:
+    """Returns the beginning of the answer, or nothing if the server closes the connection."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(data)
+    answer = b""
+    with suppress(ConnectionError):
+        answer = await asyncio.wait_for(reader.read(100), timeout=5)
+    writer.transport.abort()
+    return answer
 
 
 async def _until(condition: Callable[[], bool]) -> None:

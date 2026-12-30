@@ -81,7 +81,9 @@ async def run_site() -> None:
                     answers.add(answer)
                     answer.add_done_callback(answers.discard)
         except Exception as e:
-            logger.warning("Not connected to the hub: %s: %s", type(e).__name__, e)
+            logger.warning(
+                "Not connected to the hub (wrong URL or token?): %s: %s", type(e).__name__, e
+            )
         await asyncio.sleep(RECONNECT_DELAY)
 
 

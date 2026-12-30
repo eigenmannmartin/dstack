@@ -3,7 +3,7 @@ import importlib.resources
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Annotated, Awaitable, Callable, List, Optional
 
 import sentry_sdk
@@ -221,7 +221,8 @@ async def lifespan(app: FastAPI):
     for func in _ON_STARTUP_HOOKS:
         await func(app)
     federation_site = asyncio.create_task(run_site())
-    yield
+    async with nullcontext() if settings.FEDERATION_PORT is None else federation.listen():
+        yield
     federation_site.cancel()
     PROBES_SCHEDULER.shutdown(wait=False)
     if pipeline_manager is not None:
@@ -294,7 +295,8 @@ def register_routes(app: FastAPI, statics_package: Optional[str] = "dstack._inte
     app.include_router(exports.project_router)
     app.include_router(imports.project_router)
     app.include_router(sshproxy.router)
-    app.router.routes.append(federation.route)
+    if settings.FEDERATION_PORT is None:
+        app.router.routes.append(federation.route)
     app.include_router(public_keys.router)
 
     @app.exception_handler(ForbiddenError)

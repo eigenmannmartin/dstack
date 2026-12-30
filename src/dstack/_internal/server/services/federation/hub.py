@@ -6,12 +6,13 @@ import hashlib
 from contextlib import suppress
 from hmac import compare_digest
 from itertools import count
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 import httpx2
 from sqlalchemy import select
-from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect
+from websockets.exceptions import ConnectionClosed
 
 from dstack._internal.core.backends.federated.compute import FederatedInstanceBackendData
 from dstack._internal.core.backends.federated.link import (
@@ -33,6 +34,8 @@ from dstack._internal.server.db import get_session_ctx
 from dstack._internal.server.models import BackendModel, ProjectModel
 from dstack._internal.server.services.ssh_connections.errors import PeerConnectionError
 
+CLOSED = (WebSocketDisconnect, RuntimeError, ConnectionClosed)
+"""What a closed connection raises: one of the first two on the port of the API, else the last."""
 AUTHORIZATION_CHECK_INTERVAL = 60
 SITE_CONNECT_TIMEOUT = 20
 """How long a site may take to connect to a job, on top of the runner's time to answer."""
@@ -57,7 +60,15 @@ async def is_authorized(project_id: UUID, token: str) -> bool:
     return compare_digest(config.token_hash, hashlib.sha256(token.encode()).hexdigest())
 
 
-async def serve_site(websocket: WebSocket, project_id: UUID, token: str) -> None:
+class Connection(Protocol):
+    """Starlette's on the port of the API, that of `websockets` on a port of its own."""
+
+    async def receive_text(self) -> Any: ...
+    async def send_text(self, data: str, /) -> None: ...
+    async def close(self) -> None: ...
+
+
+async def serve_site(websocket: Connection, project_id: UUID, token: str) -> None:
     """Runs until the site disconnects, connects anew, or is no longer authorized."""
     link = site_links[project_id] = HubLink(websocket)
     try:
@@ -66,8 +77,8 @@ async def serve_site(websocket: WebSocket, project_id: UUID, token: str) -> None
                 async with asyncio.timeout(AUTHORIZATION_CHECK_INTERVAL):
                     await link.receive_answers()
         await websocket.close()
-    except (WebSocketDisconnect, RuntimeError):
-        pass  # Starlette raises either once the connection is closed
+    except CLOSED:
+        pass
     finally:
         link.cancel_calls()
         if site_links.get(project_id) is link:
@@ -75,7 +86,7 @@ async def serve_site(websocket: WebSocket, project_id: UUID, token: str) -> None
 
 
 class HubLink:
-    def __init__(self, websocket: WebSocket) -> None:
+    def __init__(self, websocket: Connection) -> None:
         self._websocket = websocket
         self._loop = asyncio.get_running_loop()
         self._ids = count()
@@ -104,7 +115,7 @@ class HubLink:
             async with asyncio.timeout(timeout):
                 await self._websocket.send_text(dump_message(request))
                 response = await answer
-        except (TimeoutError, WebSocketDisconnect, RuntimeError, asyncio.CancelledError) as e:
+        except (TimeoutError, asyncio.CancelledError, *CLOSED) as e:
             raise ComputeError(f"The site did not answer: {type(e).__name__}") from e
         finally:
             del self._answers[request.id]
